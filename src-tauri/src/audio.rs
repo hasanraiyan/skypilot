@@ -128,20 +128,22 @@ impl AudioPlayer {
 
 /// Captures default microphone audio, resamples to 16 kHz mono 16-bit PCM,
 /// and sends base64 chunks through `tx` until the returned stream is dropped.
-#[allow(dead_code)]
+/// Returns `(stream, device_summary)` so callers can log which mic was opened.
 pub fn start_mic_stream_16k(
     tx: tokio::sync::mpsc::UnboundedSender<String>,
-) -> Result<cpal::Stream, String> {
+) -> Result<(cpal::Stream, String), String> {
     let host = cpal::default_host();
     let device = host
         .default_input_device()
         .ok_or_else(|| "No default microphone found.".to_string())?;
+    let name = device.name().unwrap_or_else(|_| "Unknown Mic".to_string());
     let supported = device
         .default_input_config()
-        .map_err(|e| format!("Mic config failed: {e}"))?;
+        .map_err(|e| format!("Mic config failed for '{name}': {e}"))?;
 
     let in_rate = supported.sample_rate().0;
     let channels = supported.channels() as usize;
+    let summary = format!("{name} ({in_rate} Hz, {channels} ch, {:?})", supported.sample_format());
     let config: StreamConfig = supported.clone().into();
     let ratio = in_rate as f64 / 16000.0;
     let err_fn = |_| {};
@@ -180,7 +182,7 @@ pub fn start_mic_stream_16k(
                     err_fn,
                     None,
                 )
-                .map_err(|e| format!("build_input_stream(f32) failed: {e}"))?
+                .map_err(|e| format!("build_input_stream(f32) failed for '{name}': {e}"))?
         }
         SampleFormat::I16 => {
             let send = send_mono;
@@ -199,11 +201,11 @@ pub fn start_mic_stream_16k(
                     err_fn,
                     None,
                 )
-                .map_err(|e| format!("build_input_stream(i16) failed: {e}"))?
+                .map_err(|e| format!("build_input_stream(i16) failed for '{name}': {e}"))?
         }
-        _ => return Err("Unsupported microphone sample format.".to_string()),
+        other => return Err(format!("Unsupported mic sample format on '{name}': {other:?}")),
     };
 
-    stream.play().map_err(|e| format!("Mic stream play failed: {e}"))?;
-    Ok(stream)
+    stream.play().map_err(|e| format!("Mic stream play failed for '{name}': {e}"))?;
+    Ok((stream, summary))
 }

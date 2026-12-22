@@ -413,14 +413,19 @@ async fn run_persistent_loop(
     // Continuous 16 kHz PCM mic capture stream on dedicated thread
     let (mic_tx, mut mic_rx) = mpsc::unbounded_channel::<String>();
     let (mic_stop_tx, mic_stop_rx) = std::sync::mpsc::channel::<()>();
-    std::thread::spawn(move || {
-        let Ok(_stream) = audio::start_mic_stream_16k(mic_tx) else {
-            return;
-        };
-        let _ = mic_stop_rx.recv();
+    let shared_mic = Arc::clone(&shared);
+    std::thread::spawn(move || match audio::start_mic_stream_16k(mic_tx) {
+        Ok((_stream, summary)) => {
+            shared_mic.log("ok", format!("Mic active: {summary}"));
+            let _ = mic_stop_rx.recv();
+        }
+        Err(e) => {
+            shared_mic.log("warn", format!("Mic failed to open: {e}"));
+        }
     });
 
     let mut setup_ready = false;
+    let mut logged_first_mic = false;
     let mut pending_prompts: Vec<String> = Vec::new();
     let mut turn_transcript = String::new();
     let mut last_activity = Instant::now();
@@ -478,6 +483,10 @@ async fn run_persistent_loop(
 
             Some(mic_b64) = mic_rx.recv() => {
                 if setup_ready && shared.status() != SessionStatus::Stopped {
+                    if !logged_first_mic {
+                        logged_first_mic = true;
+                        shared.log("info", "First 16kHz mic audio chunk streamed to Gemini Live");
+                    }
                     let chunk = json!({
                         "realtimeInput": {
                             "mediaChunks": [{
