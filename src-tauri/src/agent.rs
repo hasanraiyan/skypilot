@@ -5,8 +5,9 @@ use crate::{
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use state::{AgentActivity, SessionStatus, SharedState};
+use std::collections::HashMap;
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -821,9 +822,9 @@ async fn run_persistent_loop(
     });
 
     // Persistent zero-flicker WGC monitor stream (0% CPU when idle, JPEG q=72 + 16×10 thumb when armed)
-    let live_stream = if live_screen {
+    let live_stream: Option<Arc<capture::LiveScreenStream>> = if live_screen {
         match capture::LiveScreenStream::start_primary_monitor() {
-            Ok(s) => Some(s),
+            Ok(s) => Some(Arc::new(s)),
             Err(e) => {
                 shared.log("warn", format!("Live screen stream unavailable: {e}"));
                 None
@@ -833,7 +834,7 @@ async fn run_persistent_loop(
         None
     };
 
-    let recorder = session_recorder::SessionRecorder::start(&model_id);
+    let recorder = Arc::new(session_recorder::SessionRecorder::start(&model_id));
     if let Some(dir) = recorder.dir_display() {
         shared.log("ok", format!("Debug session folder: {dir}"));
     }
@@ -845,6 +846,13 @@ async fn run_persistent_loop(
             "activeTools": tool_registry::ACTIVE_TOOLS,
         }),
     );
+
+    // Async background ComputerAgent task registry (keeps 4 dots, mic & Stop button 100% responsive!)
+    let mut bg_tasks: HashMap<String, (Arc<AtomicBool>, Arc<Mutex<computer_agent::TaskProgress>>)> =
+        HashMap::new();
+    let mut next_task_id: u64 = 1;
+    let active_bg_tasks = Arc::new(AtomicUsize::new(0));
+    let (task_done_tx, mut task_done_rx) = mpsc::unbounded_channel::<(String, Value)>();
 
     let mut vision = AdaptiveVisionController::new();
     let mut tool_state = SessionToolState::new();
@@ -869,19 +877,25 @@ async fn run_persistent_loop(
             if let Some(ref p) = player {
                 p.clear();
             }
+            for (cancel, _) in bg_tasks.values() {
+                cancel.store(true, Ordering::SeqCst);
+            }
             shared.log("stop", "Persistent live session stopped by user");
             break;
         }
 
-        // Sync echo-shield flag + exact 4-dot color states:
+        // Sync echo-shield flag + exact 4-dot color states (never stuck!):
+        // - Speaking / Background task working: BLUE wave
+        // - Hearing user voice: GREEN wave
         // - Silent/Waiting: Idle (flat gray dots)
-        // - Hearing user voice: Listening (GREEN wave)
-        // - AI doing action / speaking: Working / Speaking (BLUE wave)
         let speaking = player.as_ref().map(|p| p.has_pending()).unwrap_or(false);
+        let working = active_bg_tasks.load(Ordering::SeqCst) > 0;
         ai_speaking_flag.store(speaking, Ordering::SeqCst);
         if setup_ready {
             if speaking {
                 shared.set_activity(AgentActivity::Speaking);
+            } else if working {
+                shared.set_activity(AgentActivity::Working);
             } else if user_hearing {
                 shared.set_activity(AgentActivity::Listening);
             } else {
@@ -890,6 +904,27 @@ async fn run_persistent_loop(
         }
 
         tokio::select! {
+            // Async background computer_agent completion notifier — wakes gemini-4-live immediately!
+            Some((tid, res)) = task_done_rx.recv() => {
+                last_activity = Instant::now();
+                user_turn_since_reply = true;
+                suppressing_repeat = false;
+                let ok = res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                let note = format!(
+                    "[BACKGROUND TASK {tid} {}] {}",
+                    if ok { "COMPLETED" } else { "FAILED" },
+                    res
+                );
+                recorder.record_event("cu.notify_live", json!({ "taskId": tid, "ok": ok, "result": res }));
+                let msg = json!({
+                    "clientContent": {
+                        "turns": [{ "role": "user", "parts": [{ "text": note }] }],
+                        "turnComplete": true
+                    }
+                });
+                let _ = write.send(Message::Text(msg.to_string())).await;
+            }
+
             // Option C Adaptive Vision tick: 0 FPS when Idle, burst on task/VAD/tool, backoff + perceptual diff
             _ = vision_tick.tick() => {
                 let now = Instant::now();
@@ -1208,22 +1243,84 @@ async fn run_persistent_loop(
                             let span_start = telemetry::now_ms();
                             let span_timer = Instant::now();
                             let (mut result, img) = if name == "run_computer_task" {
-                                let goal = args.get("goal").and_then(|v| v.as_str()).unwrap_or("");
+                                let goal = args.get("goal").and_then(|v| v.as_str()).unwrap_or("").to_string();
                                 let max_steps = args
                                     .get("maxSteps")
                                     .and_then(|v| v.as_u64())
                                     .map(|n| n as usize);
-                                let cu_res = computer_agent::run_computer_task(
-                                    &shared,
-                                    live_stream.as_ref(),
-                                    &recorder,
-                                    goal,
-                                    max_steps,
+                                let tid = format!("task_{next_task_id}");
+                                next_task_id += 1;
+                                let cancel_flag = Arc::new(AtomicBool::new(false));
+                                let prog = Arc::new(Mutex::new(computer_agent::TaskProgress {
+                                    status: "running".to_string(),
+                                    steps: 0,
+                                    last_action: "starting".to_string(),
+                                    result: None,
+                                }));
+                                bg_tasks.insert(tid.clone(), (Arc::clone(&cancel_flag), Arc::clone(&prog)));
+                                active_bg_tasks.fetch_add(1, Ordering::SeqCst);
+                                shared.set_activity(AgentActivity::Working);
+
+                                let shared_bg = Arc::clone(&shared);
+                                let stream_bg = live_stream.clone();
+                                let rec_bg = Arc::clone(&recorder);
+                                let done_tx = task_done_tx.clone();
+                                let counter_bg = Arc::clone(&active_bg_tasks);
+                                let tid_bg = tid.clone();
+                                let goal_bg = goal.clone();
+                                tokio::spawn(async move {
+                                    let cu_res = computer_agent::run_computer_task(
+                                        &shared_bg,
+                                        stream_bg.as_deref(),
+                                        &rec_bg,
+                                        &goal_bg,
+                                        max_steps,
+                                        Some(cancel_flag),
+                                        Some(prog),
+                                    )
+                                    .await;
+                                    counter_bg.fetch_sub(1, Ordering::SeqCst);
+                                    let _ = done_tx.send((tid_bg, cu_res));
+                                });
+
+                                (
+                                    json!({
+                                        "ok": true,
+                                        "taskId": tid,
+                                        "status": "running",
+                                        "goal": goal,
+                                        "note": "Task started in background. You will be auto-notified when it finishes."
+                                    }),
+                                    None,
                                 )
-                                .await;
-                                (cu_res, None)
+                            } else if name == "check_task_status" {
+                                let tid = args.get("taskId").and_then(|v| v.as_str()).unwrap_or("");
+                                if let Some((_, prog)) = bg_tasks.get(tid) {
+                                    let g = prog.lock().unwrap();
+                                    (
+                                        json!({
+                                            "ok": true,
+                                            "taskId": tid,
+                                            "status": g.status,
+                                            "steps": g.steps,
+                                            "lastAction": g.last_action,
+                                            "result": g.result,
+                                        }),
+                                        None,
+                                    )
+                                } else {
+                                    (json!({ "ok": false, "error": format!("Unknown taskId: {tid}") }), None)
+                                }
+                            } else if name == "cancel_task" {
+                                let tid = args.get("taskId").and_then(|v| v.as_str()).unwrap_or("");
+                                if let Some((cancel, _)) = bg_tasks.get(tid) {
+                                    cancel.store(true, Ordering::SeqCst);
+                                    (json!({ "ok": true, "taskId": tid, "status": "cancelling" }), None)
+                                } else {
+                                    (json!({ "ok": false, "error": format!("Unknown taskId: {tid}") }), None)
+                                }
                             } else {
-                                execute_tool(&shared, live_stream.as_ref(), &mut tool_state, &name, &args)
+                                execute_tool(&shared, live_stream.as_deref(), &mut tool_state, &name, &args)
                             };
                             let dur_ms = span_timer.elapsed().as_secs_f64() * 1000.0;
                             let ok = result.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);

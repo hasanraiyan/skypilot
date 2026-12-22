@@ -3,7 +3,17 @@ use crate::{
     windows_api,
 };
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub struct TaskProgress {
+    pub status: String, // "running" | "done" | "failed" | "cancelled"
+    pub steps: usize,
+    pub last_action: String,
+    pub result: Option<Value>,
+}
 
 const PRIMARY_MODEL: &str = "gemini-4-hydrogen";
 const FALLBACK_MODEL: &str = "gemini-4-helium";
@@ -135,24 +145,50 @@ async fn call_grounder_model(
     Err(format!("{model} returned no valid action JSON"))
 }
 
-/// Runs the dedicated `gemini-4-hydrogen` (fallback: `gemini-4-helium`) computer-use loop.
-/// `gemini-4-live` calls this ONE tool instead of guessing mouse coordinates itself.
+/// Runs the dedicated `gemini-4-hydrogen` (with automatic fallback) computer-use loop.
+/// Supports per-task cancellation via `cancel_flag` and live progress updates via `progress`.
 pub async fn run_computer_task(
     shared: &SharedState,
     live_stream: Option<&capture::LiveScreenStream>,
     recorder: &session_recorder::SessionRecorder,
     goal: &str,
     max_steps_arg: Option<usize>,
+    cancel_flag: Option<Arc<AtomicBool>>,
+    progress: Option<Arc<Mutex<TaskProgress>>>,
 ) -> Value {
+    let is_cancelled = || -> bool {
+        !shared.is_active()
+            || cancel_flag
+                .as_ref()
+                .map(|f| f.load(Ordering::SeqCst))
+                .unwrap_or(false)
+    };
+    let set_prog = |status: &str, steps: usize, last_action: String, result: Option<Value>| {
+        if let Some(ref p) = progress {
+            if let Ok(mut g) = p.lock() {
+                g.status = status.to_string();
+                g.steps = steps;
+                g.last_action = last_action;
+                g.result = result;
+            }
+        }
+    };
+
     let Some(api_key) = credentials::read_api_key() else {
-        return json!({ "ok": false, "error": "Gemini API key missing in Credential Manager." });
+        let res = json!({ "ok": false, "error": "Gemini API key missing in Credential Manager." });
+        set_prog("failed", 0, "missing key".to_string(), Some(res.clone()));
+        return res;
     };
     let client = match reqwest::Client::builder()
         .timeout(Duration::from_secs(18))
         .build()
     {
         Ok(c) => c,
-        Err(e) => return json!({ "ok": false, "error": format!("HTTP client error: {e}") }),
+        Err(e) => {
+            let res = json!({ "ok": false, "error": format!("HTTP client error: {e}") });
+            set_prog("failed", 0, "client error".to_string(), Some(res.clone()));
+            return res;
+        }
     };
 
     let max_steps = max_steps_arg.unwrap_or(DEFAULT_MAX_STEPS).clamp(1, 20);
@@ -163,10 +199,12 @@ pub async fn run_computer_task(
     recorder.record_event("cu.start", json!({ "goal": goal, "maxSteps": max_steps, "model": PRIMARY_MODEL }));
 
     for step in 1..=max_steps {
-        if !shared.is_active() {
-            shared.log("stop", "ComputerAgent cancelled (stop/Esc×2)");
+        if is_cancelled() {
+            shared.log("stop", "ComputerAgent cancelled (stop/Esc×2/taskId)");
             recorder.record_event("cu.cancelled", json!({ "step": step }));
-            return json!({ "ok": false, "error": "Cancelled by user (Esc×2 / Stop).", "steps": step - 1 });
+            let res = json!({ "ok": false, "error": "Cancelled.", "steps": step - 1 });
+            set_prog("cancelled", step - 1, "cancelled".to_string(), Some(res.clone()));
+            return res;
         }
 
         let Some(stream) = live_stream else {
@@ -202,10 +240,12 @@ pub async fn run_computer_task(
         let mut chosen: Option<Value> = None;
         let mut errors: Vec<String> = Vec::new();
         for model in [PRIMARY_MODEL, FALLBACK_MODEL, TERTIARY_MODEL, QUATERNARY_MODEL] {
-            if !shared.is_active() {
-                shared.log("stop", "ComputerAgent cancelled (stop/Esc×2)");
+            if is_cancelled() {
+                shared.log("stop", "ComputerAgent cancelled (stop/Esc×2/taskId)");
                 recorder.record_event("cu.cancelled", json!({ "step": step }));
-                return json!({ "ok": false, "error": "Cancelled by user (Esc×2 / Stop).", "steps": step - 1 });
+                let res = json!({ "ok": false, "error": "Cancelled.", "steps": step - 1 });
+                set_prog("cancelled", step - 1, "cancelled".to_string(), Some(res.clone()));
+                return res;
             }
             match call_grounder_model(
                 &client,
@@ -235,6 +275,7 @@ pub async fn run_computer_task(
         let latency_ms = t0.elapsed().as_millis();
         let kind = action.get("action").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
         let reason = action.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+        set_prog("running", step, format!("{kind}: {reason}"), None);
         shared.log("info", format!("CU[{step}] ({latency_ms}ms) → {kind} {action}"));
         recorder.record_event("cu.action", json!({ "step": step, "latencyMs": latency_ms, "action": action }));
 
@@ -243,13 +284,17 @@ pub async fn run_computer_task(
                 let summary = action.get("summary").and_then(|v| v.as_str()).unwrap_or("Done").to_string();
                 shared.log("ok", format!("ComputerAgent done ({step} steps): {summary}"));
                 recorder.record_event("cu.done", json!({ "steps": step, "summary": summary }));
-                return json!({ "ok": true, "summary": summary, "steps": step });
+                let res = json!({ "ok": true, "summary": summary, "steps": step });
+                set_prog("done", step, summary, Some(res.clone()));
+                return res;
             }
             "fail" => {
                 let summary = action.get("summary").and_then(|v| v.as_str()).unwrap_or("Task failed").to_string();
                 shared.log("warn", format!("ComputerAgent failed ({step} steps): {summary}"));
                 recorder.record_event("cu.fail", json!({ "steps": step, "summary": summary }));
-                return json!({ "ok": false, "error": summary, "steps": step });
+                let res = json!({ "ok": false, "error": summary, "steps": step });
+                set_prog("failed", step, summary, Some(res.clone()));
+                return res;
             }
             "click" => {
                 let nx = action.get("x").and_then(|v| v.as_i64()).unwrap_or(500);
