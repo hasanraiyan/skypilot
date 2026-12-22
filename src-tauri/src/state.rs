@@ -1,5 +1,8 @@
 use serde::Serialize;
 use std::collections::VecDeque;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -158,11 +161,31 @@ impl SharedState {
     }
 }
 
+fn audit_log_path() -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    let dir = PathBuf::from(base).join("SkyPilot");
+    let _ = fs::create_dir_all(&dir);
+    Some(dir.join("agent.log"))
+}
+
+fn append_audit_file(timestamp_ms: u128, level: &str, message: &str) {
+    // Redact anything that looks like a key/secret before writing to disk.
+    if message.contains("AQ.") || message.contains("AIza") || message.to_lowercase().contains("apikey=") {
+        return;
+    }
+    if let Some(path) = audit_log_path() {
+        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+            let _ = writeln!(file, "{timestamp_ms} [{level}] {message}");
+        }
+    }
+}
+
 fn push_log_locked(logs: &mut VecDeque<ActionLogEntry>, level: &str, message: String) {
     let timestamp_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
+    append_audit_file(timestamp_ms, level, &message);
     if logs.len() >= MAX_LOG_ENTRIES {
         logs.pop_front();
     }

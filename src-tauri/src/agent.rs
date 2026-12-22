@@ -1,4 +1,4 @@
-use crate::{capture, credentials, input, policy, state, uia, windows_api};
+use crate::{audio, capture, credentials, input, policy, state, uia, windows_api};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use state::{SessionStatus, SharedState};
@@ -345,9 +345,16 @@ pub async fn run_prompt_session(
 
     let mut sent_prompt = false;
     let mut final_reply = String::new();
+    let player = audio::AudioPlayer::new().ok();
+    if player.is_none() {
+        shared.log("warn", "Audio output unavailable — continuing without speaker playback");
+    }
 
     loop {
         if shared.status() == SessionStatus::Stopped {
+            if let Some(ref p) = player {
+                p.clear();
+            }
             emit_agent(&app, "status", "Stopped by user");
             let _ = write.close().await;
             return Ok("Stopped".to_string());
@@ -488,11 +495,44 @@ pub async fn run_prompt_session(
                         final_reply.push_str(t);
                         emit_agent(&app, "reply", final_reply.clone());
                     }
+                    // Play Gemini Live 24 kHz PCM voice output in real time
+                    if let Some(inline) = part.get("inlineData") {
+                        let mime = inline.get("mimeType").and_then(|v| v.as_str()).unwrap_or("");
+                        if mime.starts_with("audio/pcm") {
+                            if let Some(b64) = inline.get("data").and_then(|v| v.as_str()) {
+                                if let Some(ref p) = player {
+                                    p.push_pcm24k_base64(b64);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if sc.get("interrupted").and_then(|v| v.as_bool()).unwrap_or(false) {
+                if let Some(ref p) = player {
+                    p.clear();
                 }
             }
             if sc.get("turnComplete").and_then(|v| v.as_bool()).unwrap_or(false) {
+                if !final_reply.is_empty() {
+                    shared.log("ok", format!("AI: {}", final_reply.trim()));
+                }
                 break;
             }
+        }
+    }
+
+    // Let any remaining spoken audio finish playing cleanly (unless stopped).
+    if let Some(ref p) = player {
+        let wait_start = std::time::Instant::now();
+        while p.has_pending()
+            && shared.status() != SessionStatus::Stopped
+            && wait_start.elapsed() < Duration::from_secs(12)
+        {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        if shared.status() == SessionStatus::Stopped {
+            p.clear();
         }
     }
 

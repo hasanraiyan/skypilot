@@ -48,20 +48,18 @@ export default function App() {
   const [modelId, setModelId] = useState("gemini-4-live");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [agentLine, setAgentLine] = useState<string | null>(null);
   const [hotkeyLabel, setHotkeyLabel] = useState("Ctrl+Shift+Space");
 
   const PILL_W = 448;
   const PILL_H = 68;
-  const TOAST_H = 112;
   const PANEL_H = 460;
 
-  const resizeForMode = useCallback(async (mode: "pill" | "toast" | "panel", dockBottom = false) => {
+  const resizeForMode = useCallback(async (mode: "pill" | "panel", dockBottom = false) => {
     try {
       const win = getCurrentWindow();
       const [pos, mon] = await Promise.all([win.outerPosition(), currentMonitor()]);
       const scale = mon?.scaleFactor || 1;
-      const targetH = mode === "panel" ? PANEL_H : mode === "toast" ? TOAST_H : PILL_H;
+      const targetH = mode === "panel" ? PANEL_H : PILL_H;
 
       // Dock cleanly at bottom-center above the taskbar on startup.
       if (dockBottom && mon) {
@@ -153,15 +151,6 @@ export default function App() {
       setState(ev.payload);
     });
 
-    const unlistenAgentPromise = listen<{ kind: string; text: string }>(
-      "skypilot://agent",
-      (ev) => {
-        if (ev.payload.text) {
-          setAgentLine(ev.payload.text);
-        }
-      },
-    );
-
     // Ctrl+, toggles settings/tools drawer cleanly (no extra buttons on the pill!)
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key === ",") {
@@ -219,7 +208,6 @@ export default function App() {
       clearCollapseTimer();
       window.removeEventListener("keydown", onKeyDown);
       unlistenPromise.then((fn) => fn());
-      unlistenAgentPromise.then((fn) => fn());
       if (boundHotkey) unregister(boundHotkey).catch(() => {});
     };
   }, [clearCollapseTimer, resizeForMode]);
@@ -243,17 +231,13 @@ export default function App() {
     }
 
     setPrompt("");
-    setAgentLine("Connecting…");
     try {
-      const reply = await invoke<string>("run_agent_prompt", {
+      await invoke<string>("run_agent_prompt", {
         prompt: text,
         modelId,
       });
-      if (reply) setAgentLine(reply);
     } catch (err) {
-      const msg = String(err);
-      setError(msg);
-      setAgentLine(msg);
+      setError(String(err));
     }
   };
 
@@ -331,15 +315,6 @@ export default function App() {
     });
 
   const isOpen = !collapsed || expanded;
-
-  useEffect(() => {
-    if (expanded) return;
-    if (agentLine && isOpen) {
-      resizeForMode("toast");
-    } else {
-      resizeForMode("pill");
-    }
-  }, [agentLine, expanded, isOpen, resizeForMode]);
 
   return (
     <div className="root">
@@ -543,12 +518,6 @@ export default function App() {
                 </div>
               ))}
           </div>
-        </div>
-      )}
-
-      {!expanded && agentLine && isOpen && (
-        <div className="agent-toast" title={agentLine}>
-          {agentLine}
         </div>
       )}
 

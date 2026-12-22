@@ -1,0 +1,208 @@
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::{SampleFormat, StreamConfig};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+/// Real-time 24 kHz mono PCM player for Gemini Live audio output.
+/// Supports instant flush/clear for barge-in or emergency stop.
+pub struct AudioPlayer {
+    queue: Arc<Mutex<VecDeque<f32>>>,
+    _stream: Option<cpal::Stream>,
+    output_rate: u32,
+}
+
+unsafe impl Send for AudioPlayer {}
+
+impl AudioPlayer {
+    pub fn new() -> Result<Self, String> {
+        let host = cpal::default_host();
+        let device = host
+            .default_output_device()
+            .ok_or_else(|| "No default audio output device found.".to_string())?;
+        let supported = device
+            .default_output_config()
+            .map_err(|e| format!("Audio output config failed: {e}"))?;
+
+        let output_rate = supported.sample_rate().0;
+        let channels = supported.channels() as usize;
+        let queue = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(output_rate as usize * 2)));
+        let q_cb = Arc::clone(&queue);
+
+        let err_fn = |e| {
+            let _ = e;
+        };
+
+        let config: StreamConfig = supported.clone().into();
+        let stream = match supported.sample_format() {
+            SampleFormat::F32 => device
+                .build_output_stream(
+                    &config,
+                    move |data: &mut [f32], _| {
+                        let mut q = q_cb.lock().unwrap();
+                        for frame in data.chunks_mut(channels) {
+                            let sample = q.pop_front().unwrap_or(0.0);
+                            for ch in frame.iter_mut() {
+                                *ch = sample;
+                            }
+                        }
+                    },
+                    err_fn,
+                    None,
+                )
+                .map_err(|e| format!("build_output_stream(f32) failed: {e}"))?,
+            SampleFormat::I16 => device
+                .build_output_stream(
+                    &config,
+                    move |data: &mut [i16], _| {
+                        let mut q = q_cb.lock().unwrap();
+                        for frame in data.chunks_mut(channels) {
+                            let sample = (q.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0) * 32767.0) as i16;
+                            for ch in frame.iter_mut() {
+                                *ch = sample;
+                            }
+                        }
+                    },
+                    err_fn,
+                    None,
+                )
+                .map_err(|e| format!("build_output_stream(i16) failed: {e}"))?,
+            _ => return Err("Unsupported output audio sample format.".to_string()),
+        };
+
+        stream
+            .play()
+            .map_err(|e| format!("Audio stream play failed: {e}"))?;
+
+        Ok(Self {
+            queue,
+            _stream: Some(stream),
+            output_rate,
+        })
+    }
+
+    /// Decodes base64 16-bit little-endian PCM at 24 kHz from Gemini Live and queues it for playback.
+    pub fn push_pcm24k_base64(&self, b64: &str) {
+        let Ok(bytes) = BASE64.decode(b64) else {
+            return;
+        };
+        if bytes.len() < 2 {
+            return;
+        }
+        let samples_24k: Vec<f32> = bytes
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0)
+            .collect();
+
+        let mut q = self.queue.lock().unwrap();
+        if self.output_rate == 24000 {
+            q.extend(samples_24k);
+        } else {
+            // Simple linear resampling from 24 kHz to device native sample rate
+            let ratio = self.output_rate as f64 / 24000.0;
+            let out_len = (samples_24k.len() as f64 * ratio).round() as usize;
+            for i in 0..out_len {
+                let src_pos = i as f64 / ratio;
+                let idx = src_pos.floor() as usize;
+                let frac = (src_pos - idx as f64) as f32;
+                let s0 = samples_24k.get(idx).copied().unwrap_or(0.0);
+                let s1 = samples_24k.get(idx + 1).copied().unwrap_or(s0);
+                q.push_back(s0 + (s1 - s0) * frac);
+            }
+        }
+    }
+
+    /// Immediately clears queued audio (for barge-in, pause, or emergency stop).
+    pub fn clear(&self) {
+        if let Ok(mut q) = self.queue.lock() {
+            q.clear();
+        }
+    }
+
+    /// Returns true while buffered AI audio is still playing out to speakers.
+    pub fn has_pending(&self) -> bool {
+        self.queue.lock().map(|q| !q.is_empty()).unwrap_or(false)
+    }
+}
+
+/// Captures default microphone audio, resamples to 16 kHz mono 16-bit PCM,
+/// and sends base64 chunks through `tx` until the returned stream is dropped.
+#[allow(dead_code)]
+pub fn start_mic_stream_16k(
+    tx: tokio::sync::mpsc::UnboundedSender<String>,
+) -> Result<cpal::Stream, String> {
+    let host = cpal::default_host();
+    let device = host
+        .default_input_device()
+        .ok_or_else(|| "No default microphone found.".to_string())?;
+    let supported = device
+        .default_input_config()
+        .map_err(|e| format!("Mic config failed: {e}"))?;
+
+    let in_rate = supported.sample_rate().0;
+    let channels = supported.channels() as usize;
+    let config: StreamConfig = supported.clone().into();
+    let ratio = in_rate as f64 / 16000.0;
+    let err_fn = |_| {};
+
+    let send_mono = move |mono: Vec<f32>| {
+        if mono.is_empty() {
+            return;
+        }
+        let out_len = ((mono.len() as f64) / ratio).floor() as usize;
+        if out_len == 0 {
+            return;
+        }
+        let mut bytes = Vec::with_capacity(out_len * 2);
+        for i in 0..out_len {
+            let src_idx = ((i as f64) * ratio).floor() as usize;
+            let sample = mono.get(src_idx).copied().unwrap_or(0.0).clamp(-1.0, 1.0);
+            let s16 = (sample * 32767.0) as i16;
+            bytes.extend_from_slice(&s16.to_le_bytes());
+        }
+        let _ = tx.send(BASE64.encode(bytes));
+    };
+
+    let stream = match supported.sample_format() {
+        SampleFormat::F32 => {
+            let send = send_mono;
+            device
+                .build_input_stream(
+                    &config,
+                    move |data: &[f32], _| {
+                        let mono: Vec<f32> = data
+                            .chunks(channels)
+                            .map(|f| f.iter().copied().sum::<f32>() / channels as f32)
+                            .collect();
+                        send(mono);
+                    },
+                    err_fn,
+                    None,
+                )
+                .map_err(|e| format!("build_input_stream(f32) failed: {e}"))?
+        }
+        SampleFormat::I16 => {
+            let send = send_mono;
+            device
+                .build_input_stream(
+                    &config,
+                    move |data: &[i16], _| {
+                        let mono: Vec<f32> = data
+                            .chunks(channels)
+                            .map(|f| {
+                                f.iter().map(|&s| s as f32 / 32768.0).sum::<f32>() / channels as f32
+                            })
+                            .collect();
+                        send(mono);
+                    },
+                    err_fn,
+                    None,
+                )
+                .map_err(|e| format!("build_input_stream(i16) failed: {e}"))?
+        }
+        _ => return Err("Unsupported microphone sample format.".to_string()),
+    };
+
+    stream.play().map_err(|e| format!("Mic stream play failed: {e}"))?;
+    Ok(stream)
+}
