@@ -166,20 +166,21 @@ body,
 }
 
 .dots.idle span {
-  opacity: 0.42;
+  opacity: 0.38;
+  height: 3px;
 }
 
-/* Listening: calm slow breathing glow */
+/* User speaking (mic hearing your voice): GREEN wave */
 .dots.listening span {
   background: #10b981;
-  opacity: 0.85;
-  animation: listen-breathe 1.9s ease-in-out infinite;
+  opacity: 1;
+  animation: speak-wave 0.72s ease-in-out infinite;
 }
-.dots.listening span:nth-child(2) { animation-delay: 0.18s; }
-.dots.listening span:nth-child(3) { animation-delay: 0.36s; }
-.dots.listening span:nth-child(4) { animation-delay: 0.54s; }
+.dots.listening span:nth-child(2) { animation-delay: 0.12s; }
+.dots.listening span:nth-child(3) { animation-delay: 0.24s; }
+.dots.listening span:nth-child(4) { animation-delay: 0.36s; }
 
-/* Working (running tools): crisp fast shimmer */
+/* AI working (running tools): BLUE wave */
 .dots.working span {
   background: #2563eb;
   opacity: 1;
@@ -189,11 +190,11 @@ body,
 .dots.working span:nth-child(3) { animation-delay: 0.16s; }
 .dots.working span:nth-child(4) { animation-delay: 0.24s; }
 
-/* Speaking: lively voice waveform */
+/* AI speaking back: BLUE voice wave */
 .dots.speaking span {
-  background: #111827;
+  background: #2563eb;
   opacity: 1;
-  animation: speak-wave 0.85s ease-in-out infinite;
+  animation: speak-wave 0.8s ease-in-out infinite;
 }
 .dots.speaking span:nth-child(2) { animation-delay: 0.14s; }
 .dots.speaking span:nth-child(3) { animation-delay: 0.28s; }

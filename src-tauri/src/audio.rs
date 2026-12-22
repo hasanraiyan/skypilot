@@ -203,8 +203,9 @@ struct GatedMicPipeline {
 }
 
 impl GatedMicPipeline {
-    const THRESHOLD: f32 = 0.022;
-    const MIN_SPEECH: Duration = Duration::from_millis(100);
+    /// Tuned for quiet Windows Bluetooth HFP mics (e.g. Rockerz 412 often peaks 0.008–0.03 RMS).
+    const THRESHOLD: f32 = 0.006;
+    const MIN_SPEECH: Duration = Duration::from_millis(80);
     const END_SILENCE: Duration = Duration::from_millis(550);
 
     fn new() -> Self {
@@ -353,6 +354,7 @@ pub fn start_mic_stream_16k(
     let config: StreamConfig = supported.clone().into();
     let err_fn = |_| {};
     let pipe = Arc::new(Mutex::new(GatedMicPipeline::new()));
+    let peak_tracker = Arc::new(Mutex::new((0.0f32, Instant::now())));
 
     let handle_mono = move |mono: Vec<f32>| {
         if mono.is_empty() {
@@ -368,6 +370,19 @@ pub fn start_mic_stream_16k(
             return;
         }
         let samples_16k = resample_to_16k(&mono, in_rate);
+        let chunk_rms = rms_level(&samples_16k);
+        if let Ok(mut pt) = peak_tracker.lock() {
+            if chunk_rms > pt.0 {
+                pt.0 = chunk_rms;
+            }
+            if pt.1.elapsed() >= Duration::from_secs(4) {
+                if pt.0 > 0.0005 {
+                    eprintln!("[skypilot-mic] peak_rms={:.4}", pt.0);
+                }
+                pt.0 = 0.0;
+                pt.1 = Instant::now();
+            }
+        }
         if let Ok(mut p) = pipe.lock() {
             let (chunks, ev) = p.push_resampled(&samples_16k, Instant::now());
             for b64 in chunks {
@@ -437,8 +452,8 @@ mod tests {
     fn silence_never_transmits_and_speech_triggers_preroll_and_end() {
         let mut pipe = GatedMicPipeline::new();
         let t0 = Instant::now();
-        let silent = vec![0.002f32; BATCH_SAMPLES];
-        let loud = vec![0.15f32; BATCH_SAMPLES];
+        let silent = vec![0.001f32; BATCH_SAMPLES];
+        let loud = vec![0.025f32; BATCH_SAMPLES];
 
         // 300 ms of silence -> 0 packets sent
         let (out1, ev1) = pipe.push_resampled(&silent, t0);

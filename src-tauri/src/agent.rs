@@ -832,6 +832,7 @@ async fn run_persistent_loop(
     let mut last_spoken: Option<(String, Instant)> = None;
     let mut user_turn_since_reply = true;
     let mut suppressing_repeat = false;
+    let mut user_hearing = false;
     let mut last_activity = Instant::now();
     let mut idle_tick = tokio::time::interval(Duration::from_secs(5));
     let mut vision_tick = tokio::time::interval(Duration::from_millis(200));
@@ -846,14 +847,19 @@ async fn run_persistent_loop(
             break;
         }
 
-        // Sync echo-shield flag + 4-dot activity indicator with zero popups
+        // Sync echo-shield flag + exact 4-dot color states:
+        // - Silent/Waiting: Idle (flat gray dots)
+        // - Hearing user voice: Listening (GREEN wave)
+        // - AI doing action / speaking: Working / Speaking (BLUE wave)
         let speaking = player.as_ref().map(|p| p.has_pending()).unwrap_or(false);
         ai_speaking_flag.store(speaking, Ordering::SeqCst);
         if setup_ready {
             if speaking {
                 shared.set_activity(AgentActivity::Speaking);
-            } else {
+            } else if user_hearing {
                 shared.set_activity(AgentActivity::Listening);
+            } else {
+                shared.set_activity(AgentActivity::Idle);
             }
         }
 
@@ -903,11 +909,15 @@ async fn run_persistent_loop(
                 if setup_ready && !speaking_now {
                     match vad_ev {
                         audio::VadEvent::SpeechStarted => {
+                            user_hearing = true;
+                            shared.set_activity(AgentActivity::Listening);
                             last_activity = Instant::now();
                             user_turn_since_reply = true;
                             suppressing_repeat = false;
                         }
                         audio::VadEvent::SpeechEnded => {
+                            user_hearing = false;
+                            shared.set_activity(AgentActivity::Idle);
                             last_activity = Instant::now();
                             user_turn_since_reply = true;
                             suppressing_repeat = false;
