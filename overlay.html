@@ -262,6 +262,8 @@
             const y = Number(s.y ?? 400);
             const w = Number(s.w ?? 160);
             const h = Number(s.h ?? 80);
+            const fill = s.fill ? String(s.fill) : `${color}18`;
+            const sw = String(s.strokeWidth ?? 3.5);
             const el = document.createElementNS("http://www.w3.org/2000/svg", "rect");
             el.setAttribute("class", "ann-shape");
             el.setAttribute("x", String(x));
@@ -270,10 +272,24 @@
             el.setAttribute("height", String(h));
             el.setAttribute("rx", "10");
             el.setAttribute("stroke", color);
-            el.setAttribute("stroke-width", "3.5");
-            el.setAttribute("fill", `${color}18`);
+            el.setAttribute("stroke-width", sw);
+            el.setAttribute("fill", fill);
             g.appendChild(el);
-            addLabelPill(x + w / 2, y - 8, s.label, color, dur);
+            if (s.text) {
+              const txt = document.createElementNS("http://www.w3.org/2000/svg", "text");
+              txt.setAttribute("x", String(x + w / 2));
+              txt.setAttribute("y", String(y + h / 2 + 5));
+              txt.setAttribute("text-anchor", "middle");
+              txt.setAttribute("font-family", "Segoe UI Variable Text, Segoe UI, system-ui, sans-serif");
+              txt.setAttribute("font-size", String(Math.min(20, Math.max(12, Math.round(h * 0.24)))));
+              txt.setAttribute("font-weight", "600");
+              txt.setAttribute("fill", s.textColor || (s.fill ? "#0f172a" : "#f8fafc"));
+              txt.textContent = String(s.text).slice(0, 48);
+              g.appendChild(txt);
+            }
+            if (s.label && s.label !== s.text) {
+              addLabelPill(x + w / 2, y - 8, s.label, color, dur);
+            }
           } else if (kind === "arrow" || kind === "line") {
             const x1 = Number(s.x1 ?? 300);
             const y1 = Number(s.y1 ?? 300);
@@ -286,7 +302,7 @@
             el.setAttribute("x2", String(x2));
             el.setAttribute("y2", String(y2));
             el.setAttribute("stroke", color);
-            el.setAttribute("stroke-width", "3.8");
+            el.setAttribute("stroke-width", String(s.strokeWidth ?? 3.8));
             if (kind === "arrow") {
               el.setAttribute("marker-end", arrowMarkerId(s.color));
             }
@@ -300,7 +316,10 @@
             el.setAttribute("d", String(s.d));
             el.setAttribute("stroke", color);
             el.setAttribute("stroke-width", String(s.strokeWidth ?? 3.5));
-            if (s.fill) el.setAttribute("fill", String(s.fill));
+            el.setAttribute("fill", s.fill ? String(s.fill) : "none");
+            if (s.arrow || s.markerEnd === "arrow") {
+              el.setAttribute("marker-end", arrowMarkerId(s.color));
+            }
             g.appendChild(el);
             if (s.label) addLabelPill(Number(s.x ?? 500), Number(s.y ?? 500), s.label, color, dur);
           } else if ((kind === "polygon" || kind === "polyline") && s.points) {
