@@ -16,6 +16,7 @@ mod telemetry;
 mod tool_registry;
 mod uia;
 mod vision_policy;
+mod visual_designer;
 mod windows_api;
 
 use capture::CaptureResult;

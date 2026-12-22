@@ -159,6 +159,30 @@
         pointer-events: none;
         animation: ann-fade var(--ann-dur, 6500ms) ease forwards;
       }
+      /* HeyClicky-quality floating visual HTML/SVG card */
+      #visual-card-host {
+        position: fixed;
+        inset: 0;
+        display: grid;
+        place-items: center;
+        pointer-events: none;
+      }
+      .visual-card-frame {
+        width: 580px;
+        height: 440px;
+        border: none;
+        border-radius: 26px;
+        background: transparent;
+        filter: drop-shadow(0 20px 50px rgba(15, 23, 42, 0.35));
+        animation: card-pop-fade var(--card-dur, 12000ms) cubic-bezier(0.22, 1, 0.36, 1) forwards;
+        pointer-events: none;
+      }
+      @keyframes card-pop-fade {
+        0% { opacity: 0; transform: scale(0.92) translateY(12px); }
+        4% { opacity: 1; transform: scale(1) translateY(0); }
+        90% { opacity: 1; transform: scale(1) translateY(0); }
+        100% { opacity: 0; transform: scale(0.96) translateY(-6px); }
+      }
     </style>
   </head>
   <body>
@@ -181,6 +205,7 @@
       <g id="ann-svg-layer"></g>
     </svg>
     <div id="ann-label-layer"></div>
+    <div id="visual-card-host"></div>
     <div id="fx-layer"></div>
 
     <script type="module">
@@ -191,6 +216,22 @@
       const trailSvg = document.getElementById("trail-svg");
       const annSvgLayer = document.getElementById("ann-svg-layer");
       const annLabelLayer = document.getElementById("ann-label-layer");
+      const visualHost = document.getElementById("visual-card-host");
+
+      function showVisualCard(htmlSnippet, durationMs) {
+        visualHost.innerHTML = "";
+        const dur = Math.min(30000, Math.max(3000, Number(durationMs) || 12000));
+        const frame = document.createElement("iframe");
+        frame.className = "visual-card-frame";
+        frame.setAttribute("sandbox", "");
+        frame.style.setProperty("--card-dur", `${dur}ms`);
+        frame.srcdoc = `<!doctype html><html><head><meta charset="utf-8"/><style>
+          *{box-sizing:border-box;margin:0;padding:0;}
+          html,body{width:100%;height:100%;display:grid;place-items:center;background:transparent;overflow:hidden;font-family:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;}
+        </style></head><body>${htmlSnippet}</body></html>`;
+        visualHost.appendChild(frame);
+        setTimeout(() => { if (frame.parentNode) frame.remove(); }, dur + 150);
+      }
 
       const COLORS = {
         blue: "#2563eb",
@@ -254,7 +295,8 @@
             el.setAttribute("rx", String(r));
             el.setAttribute("ry", String(Math.round(r * 1.45)));
             el.setAttribute("stroke", color);
-            el.setAttribute("stroke-width", "3.5");
+            el.setAttribute("stroke-width", String(s.strokeWidth ?? 3.5));
+            if (s.fill) el.setAttribute("fill", String(s.fill));
             g.appendChild(el);
             addLabelPill(cx, cy - r * 1.55, s.label, color, dur);
           } else if (kind === "box" || kind === "rect") {
@@ -432,6 +474,9 @@
           spawnAnnotations(p.shapes || [], p.durationMs);
         } else if (p.type === "clear_annotations") {
           clearAnnotations();
+          visualHost.innerHTML = "";
+        } else if (p.type === "visual_card") {
+          showVisualCard(p.html || "", p.durationMs);
         }
       });
     </script>

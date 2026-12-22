@@ -1,6 +1,7 @@
 use crate::{
     audio, capture, computer_agent, credentials, input, loop_guard, overlay, policy, privacy,
-    session_recorder, state, telemetry, tool_registry, uia, vision_policy, windows_api,
+    session_recorder, state, telemetry, tool_registry, uia, vision_policy, visual_designer,
+    windows_api,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -1311,6 +1312,54 @@ async fn run_persistent_loop(
                                 } else {
                                     (json!({ "ok": false, "error": format!("Unknown taskId: {tid}") }), None)
                                 }
+                            } else if name == "render_visual" {
+                                let brief = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
+                                let duration_ms = args
+                                    .get("durationMs")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(12000)
+                                    .clamp(3000, 30000);
+                                let shared_bg = Arc::clone(&shared);
+                                let rec_bg = Arc::clone(&recorder);
+                                let brief_owned = brief.to_string();
+                                tokio::spawn(async move {
+                                    match visual_designer::generate_visual_html(&brief_owned).await {
+                                        Ok(html) => {
+                                            shared_bg.emit_fx(json!({
+                                                "type": "visual_card",
+                                                "html": html,
+                                                "durationMs": duration_ms,
+                                            }));
+                                            rec_bg.record_event(
+                                                "fx.visual_card",
+                                                json!({ "prompt": brief_owned, "bytes": html.len(), "durationMs": duration_ms }),
+                                            );
+                                            if let Some(dir) = rec_bg.dir_display() {
+                                                let path = std::path::Path::new(&dir)
+                                                    .join("frames")
+                                                    .join(format!("visual_{}.html", telemetry::now_ms()));
+                                                let full = format!(
+                                                    "<!doctype html><html><body style='margin:0;height:100vh;display:grid;place-items:center;background:#0f172a;font-family:Segoe UI,system-ui,sans-serif'>{html}</body></html>"
+                                                );
+                                                let _ = std::fs::write(path, full);
+                                            }
+                                            shared_bg.log("ok", "Rendered live visual card");
+                                        }
+                                        Err(e) => {
+                                            shared_bg.log("warn", format!("render_visual failed: {e}"));
+                                            rec_bg.record_event("fx.visual_error", json!({ "error": e }));
+                                        }
+                                    }
+                                });
+                                (
+                                    json!({
+                                        "ok": true,
+                                        "status": "rendering",
+                                        "durationMs": duration_ms,
+                                        "note": "Visual designer is generating and displaying the animated HTML/SVG card."
+                                    }),
+                                    None,
+                                )
                             } else if name == "draw_on_screen" {
                                 let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
                                 if clear {

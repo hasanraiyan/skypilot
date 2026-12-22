@@ -39,8 +39,9 @@ pub struct ToolEntry {
 /// UI tasks run asynchronously in the background with a `taskId`, keeping the 4-dot UI,
 /// mic barge-in, and Stop button 100% responsive!
 pub const ACTIVE_TOOLS: &[&str] = &[
-    // Vision, async specialist & HeyClicky-style visual annotations
+    // Vision, async specialist & HeyClicky-style visuals
     "capture_screen",
+    "render_visual",
     "draw_on_screen",
     "run_computer_task",
     "check_task_status",
@@ -106,6 +107,24 @@ pub fn all_tools() -> Vec<ToolEntry> {
                             "taskId": { "type": "STRING", "description": "The taskId to cancel." }
                         },
                         "required": ["taskId"]
+                    }
+                })
+            },
+        },
+        ToolEntry {
+            name: "render_visual",
+            group: ToolGroup::Vision,
+            declaration: || {
+                json!({
+                    "name": "render_visual",
+                    "description": "HeyClicky / Keynote quality live visual generator: spawns a dedicated design model (gemini-2.5-flash) to render a gorgeous, animated HTML+CSS+SVG floating card in the center of the user's screen. ALWAYS use this for illustrations (rockets, scenes, icons), flowcharts, concept explainers, or diagrams — much higher quality than raw draw_on_screen shapes!",
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "prompt": { "type": "STRING", "description": "Detailed visual design brief (e.g. 'Detailed colorful animated SVG rocket launching with glowing gradients and flames', 'Sleek dark-glass API flow diagram: Client -> Server -> Database -> Response')." },
+                            "durationMs": { "type": "INTEGER", "description": "Optional auto-fade duration in ms (3000-30000, default 12000)." }
+                        },
+                        "required": ["prompt"]
                     }
                 })
             },
@@ -539,7 +558,8 @@ pub fn build_system_prompt() -> String {
              You do NOT have direct mouse or keyboard tools — ALWAYS call `run_computer_task(goal)` for ANY action on the computer. \
              `run_computer_task` runs asynchronously in the background and returns a `taskId` immediately. \
              Give ONE brief acknowledgment when starting (e.g. 'On it!'), keep listening naturally, and use `check_task_status(taskId)`, `cancel_task(taskId)`, or `wait_ms(ms)` if needed. \
-             When the user asks to explain, point out, highlight, or visually guide something on screen without clicking, use `draw_on_screen(shapes)` to draw arrows, boxes, circles, and labels directly on top of the app! \
+             When the user asks to explain, draw an illustration (like a rocket/icon/curve), or show a flowchart/diagram on screen, ALWAYS use `render_visual(prompt)` for polished animated HTML/CSS/SVG quality! \
+             Use `draw_on_screen(shapes)` only for simple pointing arrows/highlights over live app buttons. \
              When the system reports a background task completed or failed, give ONE concise confirmation of the actual result — never claim success if `ok` is false."
                 .to_string(),
         );
@@ -564,7 +584,7 @@ mod tests {
     #[test]
     fn all_tools_have_unique_names() {
         let tools = all_tools();
-        assert_eq!(tools.len(), 26);
+        assert_eq!(tools.len(), 27);
         let mut seen = HashSet::new();
         for t in &tools {
             assert!(seen.insert(t.name), "Duplicate tool name: {}", t.name);
@@ -574,13 +594,14 @@ mod tests {
     }
 
     #[test]
-    fn active_declarations_match_async_dual_brain_six() {
+    fn active_declarations_match_async_dual_brain_seven() {
         let payload = active_declarations();
         let decls = payload[0]["functionDeclarations"].as_array().unwrap();
-        assert_eq!(decls.len(), 6);
+        assert_eq!(decls.len(), 7);
         let names: HashSet<&str> = decls.iter().map(|d| d["name"].as_str().unwrap()).collect();
         for expected in [
             "capture_screen",
+            "render_visual",
             "draw_on_screen",
             "run_computer_task",
             "check_task_status",
@@ -596,8 +617,9 @@ mod tests {
     #[test]
     fn summary_mentions_counts_and_groups() {
         let s = active_summary();
-        assert!(s.starts_with("6/26 tools registered"));
+        assert!(s.starts_with("7/27 tools registered"));
         assert!(s.contains("vision:capture_screen"));
+        assert!(s.contains("vision:render_visual"));
         assert!(s.contains("vision:draw_on_screen"));
         assert!(s.contains("vision:run_computer_task"));
         assert!(s.contains("system:wait_ms"));
