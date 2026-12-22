@@ -208,11 +208,17 @@ fn clear_traces(ctx: State<'_, AppCtx>) {
 }
 
 #[tauri::command]
+fn list_mics() -> Vec<String> {
+    audio::list_input_devices()
+}
+
+#[tauri::command]
 fn run_agent_prompt(
     ctx: State<'_, AppCtx>,
     prompt: Option<String>,
     model_id: Option<String>,
     live_screen: Option<bool>,
+    mic_name: Option<String>,
 ) -> Result<bool, String> {
     let model = model_id.unwrap_or_else(|| "gemini-4-live".to_string());
     let stream_video = live_screen.unwrap_or(true);
@@ -223,6 +229,7 @@ fn run_agent_prompt(
         prompt,
         model,
         stream_video,
+        mic_name,
     )?;
     Ok(reused)
 }
@@ -384,6 +391,7 @@ pub fn run() {
             delete_gemini_api_key,
             get_traces,
             clear_traces,
+            list_mics,
             run_agent_prompt,
             run_notepad_smoke_test
         ])

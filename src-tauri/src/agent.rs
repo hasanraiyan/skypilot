@@ -53,6 +53,7 @@ impl LiveSessionManager {
         prompt: Option<String>,
         model_id: String,
         live_screen: bool,
+        mic_name: Option<String>,
     ) -> Result<(), String> {
         // Fast path: reuse already-open persistent session (zero reconnect delay!)
         if let Ok(guard) = self.tx.lock() {
@@ -91,6 +92,7 @@ impl LiveSessionManager {
                     api_key,
                     model_id,
                     live_screen,
+                    mic_name,
                     resume,
                     cmd_rx,
                 )
@@ -391,6 +393,7 @@ async fn run_persistent_loop(
     api_key: String,
     model_id: String,
     live_screen: bool,
+    mic_name: Option<String>,
     resume_handle: Option<String>,
     mut cmd_rx: mpsc::UnboundedReceiver<LiveCmd>,
 ) -> Result<(), String> {
@@ -446,7 +449,7 @@ async fn run_persistent_loop(
     let (mic_tx, mut mic_rx) = mpsc::unbounded_channel::<String>();
     let (mic_stop_tx, mic_stop_rx) = std::sync::mpsc::channel::<()>();
     let shared_mic = Arc::clone(&shared);
-    std::thread::spawn(move || match audio::start_mic_stream_16k(mic_tx) {
+    std::thread::spawn(move || match audio::start_mic_stream_16k(mic_tx, mic_name) {
         Ok((_stream, summary)) => {
             shared_mic.log("ok", format!("Mic active: {summary}"));
             let _ = mic_stop_rx.recv();

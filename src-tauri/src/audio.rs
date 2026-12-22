@@ -126,16 +126,40 @@ impl AudioPlayer {
     }
 }
 
-/// Captures default microphone audio, resamples to 16 kHz mono 16-bit PCM,
-/// and sends base64 chunks through `tx` until the returned stream is dropped.
+/// Lists all available audio input devices (so the user can pick their headset mic).
+pub fn list_input_devices() -> Vec<String> {
+    let host = cpal::default_host();
+    let Ok(devices) = host.input_devices() else {
+        return Vec::new();
+    };
+    devices
+        .filter_map(|d| d.name().ok())
+        .collect()
+}
+
+/// Captures microphone audio (matching `preferred_name` if provided, otherwise default),
+/// resamples to 16 kHz mono 16-bit PCM, and sends base64 chunks through `tx`.
 /// Returns `(stream, device_summary)` so callers can log which mic was opened.
 pub fn start_mic_stream_16k(
     tx: tokio::sync::mpsc::UnboundedSender<String>,
+    preferred_name: Option<String>,
 ) -> Result<(cpal::Stream, String), String> {
     let host = cpal::default_host();
-    let device = host
-        .default_input_device()
-        .ok_or_else(|| "No default microphone found.".to_string())?;
+    let chosen = preferred_name.as_deref().and_then(|target| {
+        if target.trim().is_empty() {
+            return None;
+        }
+        host.input_devices().ok().and_then(|mut devs| {
+            devs.find(|d| {
+                d.name()
+                    .map(|n| n == target || n.to_lowercase().contains(&target.to_lowercase()))
+                    .unwrap_or(false)
+            })
+        })
+    });
+    let device = chosen
+        .or_else(|| host.default_input_device())
+        .ok_or_else(|| "No microphone found.".to_string())?;
     let name = device.name().unwrap_or_else(|_| "Unknown Mic".to_string());
     let supported = device
         .default_input_config()

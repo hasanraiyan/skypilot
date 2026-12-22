@@ -49,6 +49,10 @@ export default function App() {
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [modelId, setModelId] = useState("gemini-4-live");
   const [liveScreen, setLiveScreen] = useState(true);
+  const [mics, setMics] = useState<string[]>([]);
+  const [selectedMic, setSelectedMic] = useState<string>(
+    () => window.localStorage.getItem("skypilot.mic") || "",
+  );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [hotkeyLabel, setHotkeyLabel] = useState("Ctrl+Shift+Space");
@@ -125,6 +129,7 @@ export default function App() {
         await resizeForMode("panel");
         invoke<WindowInfo[]>("list_windows").then(setWindows).catch(() => {});
         invoke<WindowInfo | null>("get_active_window").then(setActiveWin).catch(() => {});
+        invoke<string[]>("list_mics").then(setMics).catch(() => {});
       } else {
         await resizeForMode("pill");
       }
@@ -148,6 +153,7 @@ export default function App() {
   useEffect(() => {
     invoke<StateSnapshot>("get_state").then(setState).catch(() => {});
     invoke<boolean>("has_gemini_api_key").then(setHasKey).catch(() => {});
+    invoke<string[]>("list_mics").then(setMics).catch(() => {});
     resizeForMode("pill", true);
 
     const unlistenPromise = listen<StateSnapshot>("skypilot://state", (ev) => {
@@ -238,6 +244,7 @@ export default function App() {
         prompt: text.length > 0 ? text : null,
         modelId,
         liveScreen,
+        micName: selectedMic || null,
       });
     } catch (err) {
       setError(String(err));
@@ -389,6 +396,21 @@ export default function App() {
                   value={apiKeyInput}
                   onChange={(e) => setApiKeyInput(e.target.value)}
                 />
+                <select
+                  className="input-field"
+                  value={selectedMic}
+                  onChange={(e) => {
+                    setSelectedMic(e.target.value);
+                    window.localStorage.setItem("skypilot.mic", e.target.value);
+                  }}
+                >
+                  <option value="">System default microphone</option>
+                  {mics.map((m) => (
+                    <option key={m} value={m}>
+                      {m}
+                    </option>
+                  ))}
+                </select>
                 <label className="meta" style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
                   <input
                     type="checkbox"
