@@ -150,6 +150,26 @@ pub fn inspect_window(hwnd: isize, max_elements: usize, budget_ms: u64) -> Resul
     })
 }
 
+/// Token-efficient UIA summary (~6–8× smaller than verbose JSON).
+/// Format per line: `idx|type|name|cx,cy|I` (where `I` = supports InvokePattern).
+/// Includes center coordinates directly so the model never wastes tokens doing box math.
+pub fn format_compact(snap: &UiaSnapshot, max_lines: usize) -> String {
+    let mut lines = Vec::with_capacity(snap.elements.len().min(max_lines));
+    for el in snap.elements.iter().take(max_lines) {
+        let cx = el.x + el.width / 2;
+        let cy = el.y + el.height / 2;
+        let inv = if el.supports_invoke { "I" } else { "-" };
+        let clean_name: String = el
+            .name
+            .replace(['|', '\n', '\r'], " ")
+            .chars()
+            .take(48)
+            .collect();
+        lines.push(format!("{}|{}|{}|{cx},{cy}|{inv}", el.index, el.control_type, clean_name));
+    }
+    lines.join("\n")
+}
+
 /// Reads visible text from the first Document or Edit control inside a window
 /// (used to verify actions like typing into Notepad).
 pub fn read_primary_text(hwnd: isize) -> Result<String, String> {

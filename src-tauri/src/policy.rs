@@ -21,12 +21,48 @@ const ALLOWED_APPS: &[&str] = &[
     "code",
 ];
 
+/// Strict read-only command allowlist for autonomous `run_safe_command` (no shell chaining).
+fn is_safe_command(cmd: &str) -> bool {
+    let trimmed = cmd.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // Block shell chaining / redirection / subshell metacharacters to stop injection chaining.
+    const FORBIDDEN: &[char] = &['&', '|', ';', '>', '<', '`', '$', '\n', '\r'];
+    if trimmed.chars().any(|c| FORBIDDEN.contains(&c)) {
+        return false;
+    }
+    let lower = trimmed.to_lowercase();
+    let allowed_prefixes = [
+        "git status",
+        "git diff",
+        "git log",
+        "git branch",
+        "dir",
+        "whoami",
+        "hostname",
+        "date /t",
+        "time /t",
+        "ipconfig",
+        "ver",
+        "echo ",
+    ];
+    allowed_prefixes
+        .iter()
+        .any(|p| lower == p.trim_end() || lower.starts_with(p))
+}
+
+fn is_safe_url(url: &str) -> bool {
+    let lower = url.trim().to_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://")
+}
+
 pub fn classify_tool(name: &str, args: &serde_json::Value) -> ActionRisk {
     match name {
         "list_windows" | "get_active_window" | "capture_screen" | "inspect_uia"
-        | "read_window_text" | "wait_ms" => ActionRisk::ReadOnly,
-        "focus_window" | "move_mouse" | "click_at" | "type_text" | "press_key"
-        | "invoke_element" => ActionRisk::Input,
+        | "read_window_text" | "wait_ms" | "clipboard_read" => ActionRisk::ReadOnly,
+        "focus_window" | "move_mouse" | "click_at" | "drag_mouse" | "scroll" | "type_text"
+        | "press_key" | "hotkey" | "invoke_element" | "clipboard_write" => ActionRisk::Input,
         "launch_app" => {
             let app = args
                 .get("name")
@@ -35,6 +71,22 @@ pub fn classify_tool(name: &str, args: &serde_json::Value) -> ActionRisk {
                 .trim()
                 .to_lowercase();
             if ALLOWED_APPS.contains(&app.as_str()) {
+                ActionRisk::Launch
+            } else {
+                ActionRisk::Blocked
+            }
+        }
+        "open_url" => {
+            let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            if is_safe_url(url) {
+                ActionRisk::Launch
+            } else {
+                ActionRisk::Blocked
+            }
+        }
+        "run_safe_command" => {
+            let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
+            if is_safe_command(cmd) {
                 ActionRisk::Launch
             } else {
                 ActionRisk::Blocked
@@ -56,7 +108,45 @@ pub fn authorize(state: &SharedState, name: &str, args: &serde_json::Value) -> R
             Ok(())
         }
         ActionRisk::Blocked => Err(format!(
-            "Policy blocked '{name}' (not allowlisted in Phase 3 autonomous mode)."
+            "Policy blocked '{name}' (unsafe or not allowlisted)."
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn open_url_only_allows_http_and_https() {
+        assert_eq!(
+            classify_tool("open_url", &json!({ "url": "https://youtube.com" })),
+            ActionRisk::Launch
+        );
+        assert_eq!(
+            classify_tool("open_url", &json!({ "url": "file:///C:/Windows/System32/cmd.exe" })),
+            ActionRisk::Blocked
+        );
+        assert_eq!(
+            classify_tool("open_url", &json!({ "url": "javascript:alert(1)" })),
+            ActionRisk::Blocked
+        );
+    }
+
+    #[test]
+    fn safe_command_blocks_injection_chaining() {
+        assert_eq!(
+            classify_tool("run_safe_command", &json!({ "command": "git status" })),
+            ActionRisk::Launch
+        );
+        assert_eq!(
+            classify_tool("run_safe_command", &json!({ "command": "git status && del foo" })),
+            ActionRisk::Blocked
+        );
+        assert_eq!(
+            classify_tool("run_safe_command", &json!({ "command": "rm -rf /" })),
+            ActionRisk::Blocked
+        );
     }
 }

@@ -11,7 +11,8 @@ use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
     KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, VIRTUAL_KEY, VK_CONTROL, VK_RETURN,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY,
+    VK_CONTROL, VK_RETURN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
@@ -30,7 +31,7 @@ fn send_single(input: INPUT) -> Result<(), String> {
     Ok(())
 }
 
-fn read_clipboard_text() -> Option<String> {
+pub fn read_clipboard_text() -> Option<String> {
     unsafe {
         if OpenClipboard(None).is_err() {
             return None;
@@ -54,7 +55,7 @@ fn read_clipboard_text() -> Option<String> {
     }
 }
 
-fn write_clipboard_text(text: &str) -> Result<(), String> {
+pub fn write_clipboard_text(text: &str) -> Result<(), String> {
     let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let bytes = utf16.len() * 2;
     unsafe {
@@ -314,9 +315,116 @@ pub fn smooth_move_to(state: &SharedState, target_x: i32, target_y: i32, duratio
     res
 }
 
-/// Multi-monitor & DPI-aware smooth move + left click (Skydive-style visible cursor motion).
+/// Maps human key names to Windows virtual-key codes (supports full nav/media/hotkey set).
+pub fn vk_from_name(key: &str) -> Option<u16> {
+    let k = key.trim().to_lowercase();
+    match k.as_str() {
+        "space" | "spacebar" | " " => Some(0x20),
+        "enter" | "return" => Some(0x0D),
+        "tab" => Some(0x09),
+        "escape" | "esc" => Some(0x1B),
+        "backspace" | "bs" => Some(0x08),
+        "delete" | "del" => Some(0x2E),
+        "insert" | "ins" => Some(0x2D),
+        "home" => Some(0x24),
+        "end" => Some(0x23),
+        "pageup" | "pgup" => Some(0x21),
+        "pagedown" | "pgdn" => Some(0x22),
+        "left" => Some(0x25),
+        "up" => Some(0x26),
+        "right" => Some(0x27),
+        "down" => Some(0x28),
+        "ctrl" | "control" => Some(0x11),
+        "shift" => Some(0x10),
+        "alt" => Some(0x12),
+        "win" | "meta" | "super" => Some(0x5B),
+        "f1" => Some(0x70),
+        "f2" => Some(0x71),
+        "f3" => Some(0x72),
+        "f4" => Some(0x73),
+        "f5" => Some(0x74),
+        "f6" => Some(0x75),
+        "f7" => Some(0x76),
+        "f8" => Some(0x77),
+        "f9" => Some(0x78),
+        "f10" => Some(0x79),
+        "f11" => Some(0x7A),
+        "f12" => Some(0x7B),
+        "playpause" | "media_play_pause" => Some(0xB3),
+        "mute" | "volume_mute" => Some(0xAD),
+        "volup" | "volume_up" => Some(0xAF),
+        "voldown" | "volume_down" => Some(0xAE),
+        s if s.len() == 1 => {
+            let b = s.as_bytes()[0];
+            if b.is_ascii_lowercase() {
+                Some((b - b'a' + b'A') as u16)
+            } else if b.is_ascii_digit() {
+                Some(b as u16)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Presses a chord like `["ctrl", "l"]` or `["alt", "tab"]` safely.
+pub fn press_hotkey(state: &SharedState, keys: &[String]) -> Result<(), String> {
+    if !state.is_active() {
+        return Err("Cancelled: session is not active.".to_string());
+    }
+    if keys.is_empty() || keys.len() > 4 {
+        return Err("Hotkey requires 1 to 4 keys.".to_string());
+    }
+    let mut vks = Vec::with_capacity(keys.len());
+    for k in keys {
+        let vk = vk_from_name(k).ok_or_else(|| format!("Unsupported key: {k}"))?;
+        vks.push(vk);
+    }
+    state
+        .injecting_input
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let res: Result<(), String> = (|| {
+        for &vk in &vks {
+            send_single(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(vk),
+                        wScan: 0,
+                        dwFlags: Default::default(),
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            })?;
+        }
+        thread::sleep(Duration::from_millis(25));
+        for &vk in vks.iter().rev() {
+            send_single(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(vk),
+                        wScan: 0,
+                        dwFlags: KEYEVENTF_KEYUP,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            })?;
+        }
+        Ok(())
+    })();
+    state
+        .injecting_input
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    res
+}
+
+/// Multi-monitor & DPI-aware smooth move + left click (fast 140 ms Skydive-style glide).
 pub fn click_at(state: &SharedState, x: i32, y: i32) -> Result<(), String> {
-    smooth_move_to(state, x, y, 280)?;
+    smooth_move_to(state, x, y, 140)?;
     if !state.is_active() {
         return Err("Cancelled: session is not active.".to_string());
     }
@@ -347,7 +455,99 @@ pub fn click_at(state: &SharedState, x: i32, y: i32) -> Result<(), String> {
         },
     };
     send_single(down)?;
-    thread::sleep(Duration::from_millis(20));
+    thread::sleep(Duration::from_millis(18));
     send_single(up)?;
     Ok(())
+}
+
+/// Smoothly drags from `(x1, y1)` to `(x2, y2)` with left button held (great for Paint, sliders, text selection).
+pub fn drag_mouse(
+    state: &SharedState,
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+    duration_ms: u64,
+) -> Result<(), String> {
+    smooth_move_to(state, x1, y1, 120)?;
+    if !state.is_active() {
+        return Err("Cancelled: session is not active.".to_string());
+    }
+    let (vx, vy, vw, vh) = virtual_screen_metrics();
+    state
+        .injecting_input
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let res: Result<(), String> = (|| {
+        send_single(INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_LEFTDOWN,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        })?;
+        let steps = (duration_ms / 10).clamp(10, 80) as usize;
+        let delay = Duration::from_millis((duration_ms / steps as u64).max(5));
+        for i in 1..=steps {
+            if !state.is_active() {
+                break;
+            }
+            let t = i as f64 / steps as f64;
+            let cx = (x1 as f64 + (x2 - x1) as f64 * t).round() as i32;
+            let cy = (y1 as f64 + (y2 - y1) as f64 * t).round() as i32;
+            send_move_abs(cx, cy, vx, vy, vw, vh)?;
+            thread::sleep(delay);
+        }
+        send_single(INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_LEFTUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        })?;
+        Ok(())
+    })();
+    state
+        .injecting_input
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    res
+}
+
+/// Scrolls vertically (`delta` in notches, e.g. `-3` down, `+3` up), optionally moving to `(x, y)` first.
+pub fn scroll_wheel(
+    state: &SharedState,
+    delta_notches: i32,
+    pos: Option<(i32, i32)>,
+) -> Result<(), String> {
+    if !state.is_active() {
+        return Err("Cancelled: session is not active.".to_string());
+    }
+    if let Some((x, y)) = pos {
+        smooth_move_to(state, x, y, 100)?;
+    }
+    let wheel_delta = delta_notches.clamp(-15, 15) * 120;
+    send_single(INPUT {
+        r#type: INPUT_MOUSE,
+        Anonymous: INPUT_0 {
+            mi: MOUSEINPUT {
+                dx: 0,
+                dy: 0,
+                mouseData: wheel_delta as u32,
+                dwFlags: MOUSEEVENTF_WHEEL,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    })
 }
