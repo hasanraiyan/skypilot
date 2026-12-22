@@ -225,23 +225,31 @@ body,
   50% { height: 12px; }
 }
 
-/* Single clean circular action button */
+/* Single clean circular action button (blue voice/send accent) */
 .action-btn {
   width: 40px;
   height: 40px;
   border-radius: 999px;
   border: none;
-  background: #0a0a0c;
+  background: #2563eb;
   color: #ffffff;
   cursor: pointer;
   display: grid;
   place-items: center;
   flex-shrink: 0;
-  transition: transform 0.1s, opacity 0.15s;
+  transition: transform 0.1s, background 0.15s, opacity 0.15s;
 }
 
 .action-btn:hover {
-  opacity: 0.88;
+  background: #1d4ed8;
+}
+
+.action-btn.is-stop {
+  background: #0a0a0c;
+}
+
+.action-btn.is-stop:hover {
+  background: #1f2937;
 }
 
 .action-btn:active {
@@ -682,7 +690,7 @@ body,
 
 .oneui-btn-primary {
   border: none;
-  background: #0a0a0c;
+  background: #2563eb;
   color: #ffffff;
 }
 
@@ -814,7 +822,7 @@ body,
 }
 
 .oneui-toggle-row input:checked + .oneui-switch {
-  background: #0a0a0c;
+  background: #2563eb;
 }
 
 .oneui-toggle-row input:checked + .oneui-switch::after {
