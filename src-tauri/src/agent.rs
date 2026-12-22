@@ -444,6 +444,19 @@ async fn run_persistent_loop(
     let mut idle_tick = tokio::time::interval(Duration::from_secs(5));
     let mut video_tick = tokio::time::interval(Duration::from_secs(1));
 
+    // Open ONE persistent zero-flicker WGC monitor stream for the whole live session.
+    let live_stream = if live_screen {
+        match capture::LiveScreenStream::start_primary_monitor() {
+            Ok(s) => Some(s),
+            Err(e) => {
+                shared.log("warn", format!("Live screen stream unavailable: {e}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     loop {
         if shared.status() == SessionStatus::Stopped {
             if let Some(ref p) = player {
@@ -456,28 +469,21 @@ async fn run_persistent_loop(
         tokio::select! {
             _ = video_tick.tick() => {
                 if live_screen && setup_ready && shared.status() != SessionStatus::Stopped {
-                    let cap_res = tokio::task::spawn_blocking(|| capture::capture_single_frame(None)).await;
-                    if let Ok(Ok(cap)) = cap_res {
-                        shared.set_last_capture_ms(cap.capture_ms);
-                        if let Some(b64) = cap.image_data_url.strip_prefix("data:image/png;base64,") {
-                            if !b64.is_empty() {
-                                if !logged_first_video {
-                                    logged_first_video = true;
-                                    shared.log(
-                                        "ok",
-                                        format!("Live screen (1 FPS) active ({}×{}, {:.1} ms)", cap.width, cap.height, cap.capture_ms),
-                                    );
-                                }
-                                let frame_msg = json!({
-                                    "realtimeInput": {
-                                        "mediaChunks": [{
-                                            "mimeType": "image/png",
-                                            "data": b64
-                                        }]
-                                    }
-                                });
-                                let _ = write.send(Message::Text(frame_msg.to_string())).await;
+                    if let Some(ref stream) = live_stream {
+                        if let Some((w, h, b64)) = stream.take_latest() {
+                            if !logged_first_video {
+                                logged_first_video = true;
+                                shared.log("ok", format!("Live screen (1 FPS, zero-flicker) active ({w}×{h})"));
                             }
+                            let frame_msg = json!({
+                                "realtimeInput": {
+                                    "mediaChunks": [{
+                                        "mimeType": "image/png",
+                                        "data": b64
+                                    }]
+                                }
+                            });
+                            let _ = write.send(Message::Text(frame_msg.to_string())).await;
                         }
                     }
                 }

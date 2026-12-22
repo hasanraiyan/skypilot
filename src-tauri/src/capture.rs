@@ -239,6 +239,123 @@ fn capture_with_device(
     })
 }
 
+/// Persistent zero-flicker WGC monitor stream for live 1 FPS vision.
+/// Keeps ONE `GraphicsCaptureSession` open instead of creating/closing every second
+/// (which causes Windows 11 DWM border/capture flicker).
+pub struct LiveScreenStream {
+    latest_b64: std::sync::Arc<Mutex<Option<(u32, u32, String)>>>,
+    stop_tx: mpsc::Sender<()>,
+}
+
+impl LiveScreenStream {
+    pub fn start_primary_monitor() -> Result<Self, String> {
+        let latest_b64 = std::sync::Arc::new(Mutex::new(None));
+        let latest_bg = std::sync::Arc::clone(&latest_b64);
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
+
+        thread::spawn(move || {
+            unsafe {
+                let _ = RoInitialize(RO_INIT_MULTITHREADED);
+            }
+            let init = (|| -> Result<_, String> {
+                let (d3d_device, winrt_device) = create_d3d_device()?;
+                let item = create_capture_item(None)?;
+                let size = item.Size().map_err(|e| format!("item.Size() failed: {e}"))?;
+                let frame_pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
+                    &winrt_device,
+                    DirectXPixelFormat::B8G8R8A8UIntNormalized,
+                    2,
+                    size,
+                )
+                .map_err(|e| format!("CreateFreeThreaded failed: {e}"))?;
+                let session = frame_pool
+                    .CreateCaptureSession(&item)
+                    .map_err(|e| format!("CreateCaptureSession failed: {e}"))?;
+                // Suppress yellow capture border on Windows 11 when permitted
+                let _ = session.SetIsBorderRequired(false);
+                let _ = session.SetIsCursorCaptureEnabled(true);
+                session
+                    .StartCapture()
+                    .map_err(|e| format!("StartCapture failed: {e}"))?;
+                Ok((d3d_device, frame_pool, session))
+            })();
+
+            let (d3d_device, frame_pool, session) = match init {
+                Ok(v) => {
+                    let _ = ready_tx.send(Ok(()));
+                    v
+                }
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
+                    return;
+                }
+            };
+
+            let mut last_encoded = Instant::now() - Duration::from_secs(2);
+            loop {
+                if stop_rx.try_recv().is_ok() {
+                    break;
+                }
+                if last_encoded.elapsed() >= Duration::from_millis(950) {
+                    if let Ok(frame) = frame_pool.TryGetNextFrame() {
+                        if let Ok(surface) = frame.Surface() {
+                            if let Ok(access) = surface.cast::<IDirect3DDxgiInterfaceAccess>() {
+                                if let Ok(tex) = unsafe { access.GetInterface::<ID3D11Texture2D>() } {
+                                    if let Ok((w, h, rgba)) = read_texture_rgba(&d3d_device, &tex) {
+                                        if let Some(img) = RgbaImage::from_raw(w, h, rgba) {
+                                            let preview = if w > 960 {
+                                                let new_h = ((h as f64) * (960.0 / w as f64)).round() as u32;
+                                                image::imageops::resize(&img, 960, new_h, FilterType::Triangle)
+                                            } else {
+                                                img
+                                            };
+                                            let mut png_bytes = Vec::new();
+                                            if preview
+                                                .write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+                                                .is_ok()
+                                            {
+                                                let b64 = BASE64.encode(png_bytes);
+                                                if let Ok(mut g) = latest_bg.lock() {
+                                                    *g = Some((w, h, b64));
+                                                }
+                                                last_encoded = Instant::now();
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                thread::sleep(Duration::from_millis(80));
+            }
+
+            let _ = session.Close();
+            let _ = frame_pool.Close();
+        });
+
+        ready_rx
+            .recv_timeout(Duration::from_secs(3))
+            .map_err(|_| "Live screen stream timed out during init".to_string())??;
+
+        Ok(Self {
+            latest_b64,
+            stop_tx,
+        })
+    }
+
+    pub fn take_latest(&self) -> Option<(u32, u32, String)> {
+        self.latest_b64.lock().ok()?.take()
+    }
+}
+
+impl Drop for LiveScreenStream {
+    fn drop(&mut self) {
+        let _ = self.stop_tx.send(());
+    }
+}
+
 fn read_texture_rgba(
     device: &ID3D11Device,
     src_texture: &ID3D11Texture2D,
