@@ -8,6 +8,7 @@ mod policy;
 mod safety;
 mod state;
 mod telemetry;
+mod tool_registry;
 mod uia;
 mod vision_policy;
 mod windows_api;
