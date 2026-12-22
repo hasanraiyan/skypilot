@@ -1,7 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
+import {
+  currentMonitor,
+  getCurrentWindow,
+  LogicalSize,
+  PhysicalPosition,
+} from "@tauri-apps/api/window";
 import { isRegistered, register, unregister } from "@tauri-apps/plugin-global-shortcut";
 import type {
   CaptureResult,
@@ -43,14 +48,29 @@ export default function App() {
   const [modelId, setModelId] = useState("gemini-live-1");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [agentLine, setAgentLine] = useState<string | null>(null);
   const [hotkeyLabel, setHotkeyLabel] = useState("Ctrl+Shift+Space");
 
   const resizeForMode = useCallback(async (mode: "pill" | "panel") => {
     try {
       const win = getCurrentWindow();
-      const size =
-        mode === "panel" ? new LogicalSize(448, 488) : new LogicalSize(448, 68);
-      await win.setSize(size);
+      const targetW = 448;
+      const targetH = mode === "panel" ? 460 : 68;
+      await win.setSize(new LogicalSize(targetW, targetH));
+
+      // Keep the window strictly above the Windows taskbar when expanding.
+      if (mode === "panel") {
+        const [pos, mon] = await Promise.all([win.outerPosition(), currentMonitor()]);
+        if (mon) {
+          const scale = mon.scaleFactor || 1;
+          const workBottom = mon.position.y + mon.size.height - Math.round(64 * scale);
+          const physH = Math.round(targetH * scale);
+          if (pos.y + physH > workBottom) {
+            const safeY = Math.max(mon.position.y + 8, workBottom - physH);
+            await win.setPosition(new PhysicalPosition(pos.x, safeY));
+          }
+        }
+      }
     } catch {
       // Ignore if window resize unavailable
     }
@@ -117,6 +137,15 @@ export default function App() {
       setState(ev.payload);
     });
 
+    const unlistenAgentPromise = listen<{ kind: string; text: string }>(
+      "skypilot://agent",
+      (ev) => {
+        if (ev.payload.text) {
+          setAgentLine(ev.payload.text);
+        }
+      },
+    );
+
     // Ctrl+, toggles settings/tools drawer cleanly (no extra buttons on the pill!)
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key === ",") {
@@ -174,6 +203,7 @@ export default function App() {
       clearCollapseTimer();
       window.removeEventListener("keydown", onKeyDown);
       unlistenPromise.then((fn) => fn());
+      unlistenAgentPromise.then((fn) => fn());
       if (boundHotkey) unregister(boundHotkey).catch(() => {});
     };
   }, [clearCollapseTimer, resizeForMode]);
@@ -197,7 +227,18 @@ export default function App() {
     }
 
     setPrompt("");
-    await invoke<StateSnapshot>("start_session").then(setState);
+    setAgentLine("Connecting…");
+    try {
+      const reply = await invoke<string>("run_agent_prompt", {
+        prompt: text,
+        modelId,
+      });
+      if (reply) setAgentLine(reply);
+    } catch (err) {
+      const msg = String(err);
+      setError(msg);
+      setAgentLine(msg);
+    }
   };
 
   const handleCapture = async (hwnd: number | null) => {
@@ -343,6 +384,25 @@ export default function App() {
           </button>
         </div>
       </form>
+
+      {!expanded && agentLine && isOpen && (
+        <div
+          style={{
+            width: "100%",
+            padding: "7px 14px",
+            borderRadius: "14px",
+            background: "rgba(250, 250, 252, 0.94)",
+            border: "1px solid rgba(0,0,0,0.08)",
+            fontSize: "12px",
+            color: "#111827",
+            maxHeight: "96px",
+            overflowY: "auto",
+            lineHeight: 1.4,
+          }}
+        >
+          {agentLine}
+        </div>
+      )}
 
       {expanded && (
         <div className="panel">
