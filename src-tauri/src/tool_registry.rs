@@ -39,10 +39,9 @@ pub struct ToolEntry {
 /// UI tasks run asynchronously in the background with a `taskId`, keeping the 4-dot UI,
 /// mic barge-in, and Stop button 100% responsive!
 pub const ACTIVE_TOOLS: &[&str] = &[
-    // Vision, async specialist & HeyClicky-style visuals
+    // Vision, async specialist & HeyClicky-quality visual designer
     "capture_screen",
     "render_visual",
-    "draw_on_screen",
     "run_computer_task",
     "check_task_status",
     "cancel_task",
@@ -558,8 +557,7 @@ pub fn build_system_prompt() -> String {
              You do NOT have direct mouse or keyboard tools — ALWAYS call `run_computer_task(goal)` for ANY action on the computer. \
              `run_computer_task` runs asynchronously in the background and returns a `taskId` immediately. \
              Give ONE brief acknowledgment when starting (e.g. 'On it!'), keep listening naturally, and use `check_task_status(taskId)`, `cancel_task(taskId)`, or `wait_ms(ms)` if needed. \
-             When the user asks to explain, draw an illustration (like a rocket/icon/curve), or show a flowchart/diagram on screen, ALWAYS use `render_visual(prompt)` for polished animated HTML/CSS/SVG quality! \
-             Use `draw_on_screen(shapes)` only for simple pointing arrows/highlights over live app buttons. \
+             When the user asks to explain, draw an illustration (like a rocket/icon/curve), or show a flowchart/diagram on screen, ALWAYS call `render_visual(prompt)` for polished animated HTML/CSS/SVG quality! \
              When the system reports a background task completed or failed, give ONE concise confirmation of the actual result — never claim success if `ok` is false."
                 .to_string(),
         );
@@ -594,15 +592,14 @@ mod tests {
     }
 
     #[test]
-    fn active_declarations_match_async_dual_brain_seven() {
+    fn active_declarations_match_async_dual_brain_six() {
         let payload = active_declarations();
         let decls = payload[0]["functionDeclarations"].as_array().unwrap();
-        assert_eq!(decls.len(), 7);
+        assert_eq!(decls.len(), 6);
         let names: HashSet<&str> = decls.iter().map(|d| d["name"].as_str().unwrap()).collect();
         for expected in [
             "capture_screen",
             "render_visual",
-            "draw_on_screen",
             "run_computer_task",
             "check_task_status",
             "cancel_task",
@@ -611,16 +608,16 @@ mod tests {
             assert!(names.contains(expected), "Missing active tool: {expected}");
         }
         assert!(!is_enabled("click_at"));
+        assert!(!is_enabled("draw_on_screen"));
         assert!(!is_enabled("inspect_uia"));
     }
 
     #[test]
     fn summary_mentions_counts_and_groups() {
         let s = active_summary();
-        assert!(s.starts_with("7/27 tools registered"));
+        assert!(s.starts_with("6/27 tools registered"));
         assert!(s.contains("vision:capture_screen"));
         assert!(s.contains("vision:render_visual"));
-        assert!(s.contains("vision:draw_on_screen"));
         assert!(s.contains("vision:run_computer_task"));
         assert!(s.contains("system:wait_ms"));
     }
