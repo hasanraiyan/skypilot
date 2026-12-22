@@ -316,7 +316,12 @@ pub async fn run_computer_task(
         let kind = action.get("action").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
         let reason = action.get("reason").and_then(|v| v.as_str()).unwrap_or("");
         if kind != "done" && kind != "fail" && kind != "wait" {
-            if let Some(warn) = loop_breaker.check_and_record(&kind, &action) {
+            // Strip variable "reason" text so LoopGuard catches identical actions reliably.
+            let mut action_sig = action.clone();
+            if let Some(obj) = action_sig.as_object_mut() {
+                obj.remove("reason");
+            }
+            if let Some(warn) = loop_breaker.check_and_record(&kind, &action_sig) {
                 shared.log("warn", format!("CU[{step}] loop blocked: {kind}"));
                 recorder.record_event("cu.loop_blocked", json!({ "step": step, "action": action }));
                 history.push(format!("step {step}: BLOCKED — {warn} Do NOT press the same key/hotkey again; use a different approach (e.g. Win+R to launch apps, taskbar click to switch windows)."));
@@ -452,7 +457,11 @@ pub async fn run_computer_task(
                     .map(|a| a.iter().filter_map(|k| k.as_str().map(String::from)).collect())
                     .unwrap_or_default();
                 if let Err(e) = input::press_hotkey(shared, &keys) {
-                    return json!({ "ok": false, "error": e, "steps": step });
+                    if !shared.is_active() {
+                        return json!({ "ok": false, "error": e, "steps": step });
+                    }
+                    history.push(format!("step {step}: hotkey failed ({e}) — try clicking the target or using a standard key name."));
+                    continue;
                 }
                 history.push(format!("step {step}: hotkey({keys:?}) — {reason}"));
                 tokio::time::sleep(Duration::from_millis(320)).await;

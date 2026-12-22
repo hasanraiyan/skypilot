@@ -325,8 +325,9 @@ pub fn smooth_move_to(state: &SharedState, target_x: i32, target_y: i32, duratio
 
 /// Maps human key names to Windows virtual-key codes (supports full nav/media/hotkey set).
 pub fn vk_from_name(key: &str) -> Option<u16> {
-    let k = key.trim().to_lowercase();
-    match k.as_str() {
+    let raw = key.trim().to_lowercase();
+    let k = raw.strip_prefix("number:").unwrap_or(&raw);
+    match k {
         "space" | "spacebar" | " " => Some(0x20),
         "enter" | "return" => Some(0x0D),
         "tab" => Some(0x09),
