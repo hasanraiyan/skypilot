@@ -1,14 +1,18 @@
-use crate::{audio, capture, credentials, input, policy, state, telemetry, uia, windows_api};
+use crate::{
+    audio, capture, credentials, input, policy, state, telemetry, uia, vision_policy, windows_api,
+};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
-use state::{SessionStatus, SharedState};
+use state::{AgentActivity, SessionStatus, SharedState};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
+use vision_policy::AdaptiveVisionController;
 
 const IDLE_TIMEOUT_SECS: u64 = 180;
+const MAX_RECONNECTS: u32 = 3;
 
 #[derive(Debug)]
 enum LiveCmd {
@@ -16,9 +20,16 @@ enum LiveCmd {
     Stop,
 }
 
+#[derive(Debug)]
+enum LoopOutcome {
+    CleanExit,
+    RetryableDrop(String),
+}
+
 /// Manages ONE persistent Gemini Live WebSocket session across turns
-/// with continuous 16 kHz mic input, 24 kHz speaker output, barge-in,
-/// and automatic idle/emergency cleanup.
+/// with continuous 16 kHz mic input (+ local VAD), 24 kHz speaker output,
+/// task-scoped Adaptive Vision (JPEG + perceptual diff, 0 FPS at rest),
+/// barge-in, auto-reconnect on transient drops, and clean emergency shutdown.
 pub struct LiveSessionManager {
     tx: Mutex<Option<mpsc::UnboundedSender<LiveCmd>>>,
     resumption_handle: Mutex<Option<String>>,
@@ -45,7 +56,7 @@ impl LiveSessionManager {
     }
 
     /// Sends a text prompt into the existing live session, or starts a new persistent
-    /// session (with 16 kHz mic + 24 kHz speaker) if none is active.
+    /// session (with selected mic + speaker + adaptive vision) if none is active.
     pub fn send_or_start(
         self: &Arc<Self>,
         shared: Arc<SharedState>,
@@ -54,6 +65,7 @@ impl LiveSessionManager {
         model_id: String,
         live_screen: bool,
         mic_name: Option<String>,
+        speaker_name: Option<String>,
     ) -> Result<(), String> {
         // Fast path: reuse already-open persistent session (zero reconnect delay!)
         if let Ok(guard) = self.tx.lock() {
@@ -70,9 +82,10 @@ impl LiveSessionManager {
         let api_key = credentials::read_api_key()
             .ok_or_else(|| "Gemini API key not set in Windows Credential Manager.".to_string())?;
 
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<LiveCmd>();
+        let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<LiveCmd>();
+        let mut initial_prompts = Vec::new();
         if let Some(text) = prompt {
-            let _ = cmd_tx.send(LiveCmd::SendText(text));
+            initial_prompts.push(text);
         }
 
         {
@@ -81,37 +94,71 @@ impl LiveSessionManager {
         }
 
         let manager = Arc::clone(self);
-        let resume = self.resumption_handle.lock().ok().and_then(|g| g.clone());
-
         tauri::async_runtime::spawn(async move {
-        let res =
-                run_persistent_loop(
+            let mut attempt: u32 = 0;
+            let mut carry_prompts = initial_prompts;
+
+            loop {
+                if shared.status() == SessionStatus::Stopped {
+                    break;
+                }
+                let resume = manager.resumption_handle.lock().ok().and_then(|g| g.clone());
+                let res = run_persistent_loop(
                     Arc::clone(&manager),
                     Arc::clone(&shared),
-                    tel,
-                    api_key,
-                    model_id,
+                    Arc::clone(&tel),
+                    api_key.clone(),
+                    model_id.clone(),
                     live_screen,
-                    mic_name,
+                    mic_name.clone(),
+                    speaker_name.clone(),
                     resume,
-                    cmd_rx,
+                    &mut carry_prompts,
+                    &mut cmd_rx,
                 )
                 .await;
-            if let Err(e) = res {
-                // Always clear stale resumption handles on abrupt socket disconnects (e.g. 10054)
-                // so the next turn never hits 1008 "already connected".
-                if e.contains("10054") || e.contains("1008") || e.contains("WebSocket error") {
-                    if let Ok(mut g) = manager.resumption_handle.lock() {
-                        *g = None;
+
+                match res {
+                    Ok(LoopOutcome::CleanExit) => break,
+                    Ok(LoopOutcome::RetryableDrop(reason)) => {
+                        // Clear stale resumption handle so next attempt never hits 1008 "already connected"
+                        if let Ok(mut g) = manager.resumption_handle.lock() {
+                            *g = None;
+                        }
+                        if shared.status() == SessionStatus::Stopped || attempt >= MAX_RECONNECTS {
+                            shared.log("stop", format!("Disconnected: {reason}"));
+                            break;
+                        }
+                        attempt += 1;
+                        let backoff = 1u64 << (attempt - 1); // 1s, 2s, 4s
+                        shared.log(
+                            "warn",
+                            format!("Transient drop ({reason}) — auto-reconnecting ({attempt}/{MAX_RECONNECTS}) in {backoff}s"),
+                        );
+                        tokio::time::sleep(Duration::from_secs(backoff)).await;
+                    }
+                    Err(e) => {
+                        if e.contains("10054") || e.contains("1008") || e.contains("WebSocket error")
+                        {
+                            if let Ok(mut g) = manager.resumption_handle.lock() {
+                                *g = None;
+                            }
+                        }
+                        shared.log("stop", e);
+                        break;
                     }
                 }
-                shared.log("stop", e);
             }
+
             if let Ok(mut guard) = manager.tx.lock() {
                 *guard = None;
             }
             if shared.status() != SessionStatus::Stopped {
-                shared.transition(SessionStatus::Idle, Some("Live session closed".to_string()), None);
+                shared.transition(
+                    SessionStatus::Idle,
+                    Some("Live session closed".to_string()),
+                    None,
+                );
             }
         });
 
@@ -246,6 +293,13 @@ fn tool_declarations() -> Value {
     }])
 }
 
+fn is_mutating_or_nav_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "launch_app" | "focus_window" | "invoke_element" | "click_at" | "type_text" | "press_key" | "wait_ms"
+    )
+}
+
 fn execute_tool(state: &SharedState, name: &str, args: &Value) -> (Value, Option<String>) {
     if let Err(reason) = policy::authorize(state, name, args) {
         state.log("warn", reason.clone());
@@ -378,7 +432,11 @@ fn execute_tool(state: &SharedState, name: &str, args: &Value) -> (Value, Option
             }
         }
         "wait_ms" => {
-            let ms = args.get("ms").and_then(|v| v.as_u64()).unwrap_or(1000).clamp(100, 5000);
+            let ms = args
+                .get("ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1000)
+                .clamp(100, 5000);
             std::thread::sleep(Duration::from_millis(ms));
             (json!({ "ok": true, "waitedMs": ms }), None)
         }
@@ -386,6 +444,7 @@ fn execute_tool(state: &SharedState, name: &str, args: &Value) -> (Value, Option
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_persistent_loop(
     manager: Arc<LiveSessionManager>,
     shared: Arc<SharedState>,
@@ -394,13 +453,19 @@ async fn run_persistent_loop(
     model_id: String,
     live_screen: bool,
     mic_name: Option<String>,
+    speaker_name: Option<String>,
     resume_handle: Option<String>,
-    mut cmd_rx: mpsc::UnboundedReceiver<LiveCmd>,
-) -> Result<(), String> {
+    pending_prompts: &mut Vec<String>,
+    cmd_rx: &mut mpsc::UnboundedReceiver<LiveCmd>,
+) -> Result<LoopOutcome, String> {
     let trace_id = telemetry::Telemetry::new_trace_id();
     let hs_start_ms = telemetry::now_ms();
     let hs_timer = Instant::now();
-    shared.transition(SessionStatus::Active, Some("Connecting to Gemini Live".to_string()), None);
+    shared.transition(
+        SessionStatus::Active,
+        Some("Connecting to Gemini Live".to_string()),
+        None,
+    );
 
     let url = format!(
         "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key={api_key}"
@@ -439,37 +504,37 @@ async fn run_persistent_loop(
         .await
         .map_err(|e| format!("Setup send failed: {e}"))?;
 
-    // Real-time 24 kHz PCM output player
-    let player = audio::AudioPlayer::new().ok();
-    if player.is_none() {
-        shared.log("warn", "No audio output device — continuing without speaker playback");
-    }
-
-    // Continuous 16 kHz PCM mic capture stream on dedicated thread
-    let (mic_tx, mut mic_rx) = mpsc::unbounded_channel::<String>();
-    let (mic_stop_tx, mic_stop_rx) = std::sync::mpsc::channel::<()>();
-    let shared_mic = Arc::clone(&shared);
-    std::thread::spawn(move || match audio::start_mic_stream_16k(mic_tx, mic_name) {
-        Ok((_stream, summary)) => {
-            shared_mic.log("ok", format!("Mic active: {summary}"));
-            let _ = mic_stop_rx.recv();
+    // Real-time 24 kHz PCM output player (honors user's selected headset/speaker!)
+    let player = match audio::AudioPlayer::new(speaker_name) {
+        Ok(p) => {
+            shared.log("ok", format!("Speaker active: {}", p.device_name));
+            Some(p)
         }
         Err(e) => {
-            shared_mic.log("warn", format!("Mic failed to open: {e}"));
+            shared.log("warn", format!("Speaker unavailable: {e}"));
+            None
+        }
+    };
+
+    // Continuous 16 kHz PCM mic capture stream + local RMS VAD on dedicated thread
+    let (mic_tx, mut mic_rx) = mpsc::unbounded_channel::<String>();
+    let (vad_tx, mut vad_rx) = mpsc::unbounded_channel::<audio::VadEvent>();
+    let (mic_stop_tx, mic_stop_rx) = std::sync::mpsc::channel::<()>();
+    let shared_mic = Arc::clone(&shared);
+    let muted_flag = Arc::clone(&shared.mic_muted);
+    std::thread::spawn(move || {
+        match audio::start_mic_stream_16k(mic_tx, vad_tx, mic_name, muted_flag) {
+            Ok((_stream, summary)) => {
+                shared_mic.log("ok", format!("Mic active: {summary}"));
+                let _ = mic_stop_rx.recv();
+            }
+            Err(e) => {
+                shared_mic.log("warn", format!("Mic failed to open: {e}"));
+            }
         }
     });
 
-    let mut setup_ready = false;
-    let mut logged_first_mic = false;
-    let mut logged_first_video = false;
-    let mut last_frame_hash: u64 = 0;
-    let mut pending_prompts: Vec<String> = Vec::new();
-    let mut turn_transcript = String::new();
-    let mut last_activity = Instant::now();
-    let mut idle_tick = tokio::time::interval(Duration::from_secs(5));
-    let mut video_tick = tokio::time::interval(Duration::from_secs(1));
-
-    // Open ONE persistent zero-flicker WGC monitor stream for the whole live session.
+    // Persistent zero-flicker WGC monitor stream (0% CPU when idle, JPEG q=72 + 16×10 thumb when armed)
     let live_stream = if live_screen {
         match capture::LiveScreenStream::start_primary_monitor() {
             Ok(s) => Some(s),
@@ -482,6 +547,17 @@ async fn run_persistent_loop(
         None
     };
 
+    let mut vision = AdaptiveVisionController::new();
+    let mut setup_ready = false;
+    let mut logged_first_mic = false;
+    let mut logged_first_frame = false;
+    let mut turn_transcript = String::new();
+    let mut last_activity = Instant::now();
+    let mut tools_in_flight = false;
+    let mut idle_tick = tokio::time::interval(Duration::from_secs(5));
+    let mut vision_tick = tokio::time::interval(Duration::from_millis(200));
+    let mut outcome = LoopOutcome::CleanExit;
+
     loop {
         if shared.status() == SessionStatus::Stopped {
             if let Some(ref p) = player {
@@ -491,49 +567,76 @@ async fn run_persistent_loop(
             break;
         }
 
-        tokio::select! {
-            _ = video_tick.tick() => {
-                let speaking = player.as_ref().map(|p| p.has_pending()).unwrap_or(false);
-                if live_screen && setup_ready && !speaking && shared.status() != SessionStatus::Stopped {
-                    if let Some(ref stream) = live_stream {
-                        if let Some((w, h, b64)) = stream.take_latest() {
-                            // Skip sending duplicate/unchanged frames so Gemini doesn't keep re-announcing finished work.
-                            use std::hash::{Hash, Hasher};
-                            let mut hasher = std::collections::hash_map::DefaultHasher::new();
-                            b64.len().hash(&mut hasher);
-                            if b64.len() > 2000 {
-                                b64.as_bytes()[..1000].hash(&mut hasher);
-                                b64.as_bytes()[b64.len() - 1000..].hash(&mut hasher);
-                            } else {
-                                b64.hash(&mut hasher);
-                            }
-                            let hval = hasher.finish();
-                            if hval == last_frame_hash {
-                                continue;
-                            }
-                            last_frame_hash = hval;
+        // Keep the 4-dot activity indicator accurate with zero popups
+        let speaking = player.as_ref().map(|p| p.has_pending()).unwrap_or(false);
+        if setup_ready {
+            if tools_in_flight {
+                shared.set_activity(AgentActivity::Working);
+            } else if speaking {
+                shared.set_activity(AgentActivity::Speaking);
+            } else {
+                shared.set_activity(AgentActivity::Listening);
+            }
+        }
 
-                            if !logged_first_video {
-                                logged_first_video = true;
-                                shared.log("ok", format!("Live screen (1 FPS, zero-flicker, diff-gated) active ({w}×{h})"));
-                            }
-                            let frame_msg = json!({
-                                "realtimeInput": {
-                                    "mediaChunks": [{
-                                        "mimeType": "image/png",
-                                        "data": b64
-                                    }]
+        tokio::select! {
+            // Option C Adaptive Vision tick: 0 FPS when Idle, burst on task/VAD/tool, backoff + perceptual diff
+            _ = vision_tick.tick() => {
+                let now = Instant::now();
+                let wants = live_screen && setup_ready && vision.wants_capture(now);
+                if let Some(ref stream) = live_stream {
+                    stream.set_armed(live_screen && vision.is_armed() && !speaking);
+                    if wants && !speaking {
+                        stream.request_immediate();
+                        if let Some(frame) = stream.latest() {
+                            if let Some(reason) = vision.should_send(now, speaking, &frame.thumb) {
+                                shared.set_last_capture_ms(frame.encode_ms);
+                                if !logged_first_frame {
+                                    logged_first_frame = true;
+                                    shared.log(
+                                        "ok",
+                                        format!(
+                                            "Adaptive JPEG vision ready ({}×{}, {:.1} KB, {:.1} ms enc, {:?})",
+                                            frame.width,
+                                            frame.height,
+                                            frame.jpeg_bytes as f64 / 1024.0,
+                                            frame.encode_ms,
+                                            reason
+                                        ),
+                                    );
                                 }
-                            });
-                            let _ = write.send(Message::Text(frame_msg.to_string())).await;
+                                let frame_msg = json!({
+                                    "realtimeInput": {
+                                        "mediaChunks": [{
+                                            "mimeType": "image/jpeg",
+                                            "data": frame.jpeg_b64
+                                        }]
+                                    }
+                                });
+                                let _ = write.send(Message::Text(frame_msg.to_string())).await;
+                            }
+                        }
+                    }
+                }
+            }
+
+            Some(vad_ev) = vad_rx.recv() => {
+                let speaking_now = player.as_ref().map(|p| p.has_pending()).unwrap_or(false);
+                if setup_ready && live_screen && !speaking_now {
+                    if vad_ev == audio::VadEvent::SpeechEnded {
+                        last_activity = Instant::now();
+                        vision.on_task_trigger(Instant::now());
+                        if let Some(ref stream) = live_stream {
+                            stream.set_armed(true);
+                            stream.request_immediate();
                         }
                     }
                 }
             }
 
             _ = idle_tick.tick() => {
-                let speaking = player.as_ref().map(|p| p.has_pending()).unwrap_or(false);
-                if !speaking && last_activity.elapsed() > Duration::from_secs(IDLE_TIMEOUT_SECS) {
+                let speaking_now = player.as_ref().map(|p| p.has_pending()).unwrap_or(false);
+                if !speaking_now && last_activity.elapsed() > Duration::from_secs(IDLE_TIMEOUT_SECS) {
                     shared.log("info", "Closing idle Gemini Live session (3 min inactive)");
                     break;
                 }
@@ -547,7 +650,6 @@ async fn run_persistent_loop(
                         break;
                     }
                     LiveCmd::SendText(text) => {
-                        // Resume Active automatically when the user issues a new command
                         if shared.status() != SessionStatus::Active {
                             shared.transition(
                                 SessionStatus::Active,
@@ -558,6 +660,14 @@ async fn run_persistent_loop(
                         if !setup_ready {
                             pending_prompts.push(text);
                         } else {
+                            // Arm 1 fresh JPEG snapshot immediately on text command!
+                            if live_screen {
+                                vision.on_task_trigger(Instant::now());
+                                if let Some(ref stream) = live_stream {
+                                    stream.set_armed(true);
+                                    stream.request_immediate();
+                                }
+                            }
                             let msg = json!({
                                 "clientContent": {
                                     "turns": [{ "role": "user", "parts": [{ "text": text }] }],
@@ -590,8 +700,17 @@ async fn run_persistent_loop(
             }
 
             ws_opt = read.next() => {
-                let Some(ws_res) = ws_opt else { break; };
-                let msg = ws_res.map_err(|e| format!("WebSocket error: {e}"))?;
+                let Some(ws_res) = ws_opt else {
+                    outcome = LoopOutcome::RetryableDrop("stream ended".to_string());
+                    break;
+                };
+                let msg = match ws_res {
+                    Ok(m) => m,
+                    Err(e) => {
+                        outcome = LoopOutcome::RetryableDrop(format!("WebSocket error: {e}"));
+                        break;
+                    }
+                };
                 let text = match msg {
                     Message::Text(t) => t,
                     Message::Binary(b) => String::from_utf8_lossy(&b).to_string(),
@@ -603,8 +722,10 @@ async fn run_persistent_loop(
                             if let Ok(mut g) = manager.resumption_handle.lock() {
                                 *g = None;
                             }
+                            outcome = LoopOutcome::RetryableDrop(reason);
+                        } else {
+                            shared.log("warn", reason);
                         }
-                        shared.log("warn", reason);
                         break;
                     }
                     _ => continue,
@@ -629,6 +750,7 @@ async fn run_persistent_loop(
                 if payload.get("setupComplete").is_some() && !setup_ready {
                     setup_ready = true;
                     last_activity = Instant::now();
+                    shared.set_activity(AgentActivity::Listening);
                     tel.record(telemetry::TraceSpan {
                         trace_id: trace_id.clone(),
                         span_id: telemetry::Telemetry::new_span_id(),
@@ -637,10 +759,17 @@ async fn run_persistent_loop(
                         start_ms: hs_start_ms,
                         duration_ms: hs_timer.elapsed().as_secs_f64() * 1000.0,
                         status: "ok".to_string(),
-                        detail: format!("model={model_id} (mic+speaker ON)"),
+                        detail: format!("model={model_id} (adaptive JPEG vision, 0 FPS idle)"),
                     });
-                    shared.log("ok", format!("Persistent Gemini Live ready ({model_id}, mic+speaker ON)"));
+                    shared.log("ok", format!("Persistent Gemini Live ready ({model_id}, adaptive vision ON)"));
                     for queued in pending_prompts.drain(..) {
+                        if live_screen {
+                            vision.on_task_trigger(Instant::now());
+                            if let Some(ref stream) = live_stream {
+                                stream.set_armed(true);
+                                stream.request_immediate();
+                            }
+                        }
                         let msg = json!({
                             "clientContent": {
                                 "turns": [{ "role": "user", "parts": [{ "text": queued }] }],
@@ -654,13 +783,22 @@ async fn run_persistent_loop(
 
                 if let Some(tool_call) = payload.get("toolCall") {
                     last_activity = Instant::now();
+                    tools_in_flight = true;
+                    shared.set_activity(AgentActivity::Working);
                     if let Some(calls) = tool_call.get("functionCalls").and_then(|v| v.as_array()) {
                         let mut responses = Vec::new();
                         let mut frames = Vec::new();
+                        let mut saw_nav_or_mut = false;
                         for call in calls {
                             let id = call.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
                             let name = call.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
                             let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
+                            if is_mutating_or_nav_tool(&name) {
+                                saw_nav_or_mut = true;
+                            }
+                            if name == "capture_screen" && live_screen {
+                                vision.on_task_trigger(Instant::now());
+                            }
                             shared.log("info", format!("Agent → {name}"));
                             let span_start = telemetry::now_ms();
                             let span_timer = Instant::now();
@@ -702,7 +840,14 @@ async fn run_persistent_loop(
                             });
                             let _ = write.send(Message::Text(frame_msg.to_string())).await;
                         }
+                        if live_screen && saw_nav_or_mut {
+                            vision.on_tool_finished(Instant::now());
+                            if let Some(ref stream) = live_stream {
+                                stream.set_armed(true);
+                            }
+                        }
                     }
+                    tools_in_flight = false;
                 }
 
                 if let Some(sc) = payload.get("serverContent") {
@@ -732,6 +877,13 @@ async fn run_persistent_loop(
                         shared.log("info", "Barge-in: cleared buffered AI speech");
                     }
                     if sc.get("turnComplete").and_then(|v| v.as_bool()).unwrap_or(false) {
+                        // Drop vision straight back to 0 FPS on turn completion!
+                        if !tools_in_flight {
+                            vision.on_turn_complete();
+                            if let Some(ref stream) = live_stream {
+                                stream.set_armed(false);
+                            }
+                        }
                         if !turn_transcript.trim().is_empty() {
                             shared.log("ok", format!("AI: {}", turn_transcript.trim()));
                             turn_transcript.clear();
@@ -747,5 +899,5 @@ async fn run_persistent_loop(
         p.clear();
     }
     let _ = write.close().await;
-    Ok(())
+    Ok(outcome)
 }

@@ -1,4 +1,5 @@
 export type SessionStatus = "idle" | "active" | "paused" | "stopped";
+export type AgentActivity = "idle" | "listening" | "working" | "speaking" | "paused" | "stopped";
 
 export interface ActionLogEntry {
   timestampMs: number;
@@ -8,6 +9,8 @@ export interface ActionLogEntry {
 
 export interface StateSnapshot {
   status: SessionStatus;
+  activity: AgentActivity;
+  micMuted: boolean;
   reason: string | null;
   lastCaptureMs: number | null;
   lastStopLatencyMs: number | null;

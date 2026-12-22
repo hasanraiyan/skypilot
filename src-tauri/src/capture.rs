@@ -1,8 +1,10 @@
+use crate::vision_policy::{THUMB_H, THUMB_LEN, THUMB_W};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use image::{imageops::FilterType, ImageFormat, RgbaImage};
+use image::{codecs::jpeg::JpegEncoder, imageops::FilterType, ImageFormat, RgbaImage};
 use serde::Serialize;
 use std::io::Cursor;
-use std::sync::{mpsc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
 use windows::core::Interface;
@@ -239,18 +241,66 @@ fn capture_with_device(
     })
 }
 
-/// Persistent zero-flicker WGC monitor stream for live 1 FPS vision.
-/// Keeps ONE `GraphicsCaptureSession` open instead of creating/closing every second
-/// (which causes Windows 11 DWM border/capture flicker).
+/// Encoded live JPEG frame + tiny 16×10 grayscale thumbnail for perceptual diffing.
+#[derive(Clone)]
+pub struct LiveFrame {
+    pub width: u32,
+    pub height: u32,
+    pub jpeg_bytes: usize,
+    pub jpeg_b64: String,
+    pub thumb: [u8; THUMB_LEN],
+    pub encode_ms: f64,
+}
+
+fn compute_thumbnail(img: &RgbaImage) -> [u8; THUMB_LEN] {
+    let tiny = image::imageops::resize(img, THUMB_W as u32, THUMB_H as u32, FilterType::Nearest);
+    let mut out = [0u8; THUMB_LEN];
+    for (i, px) in tiny.pixels().enumerate() {
+        if i >= THUMB_LEN {
+            break;
+        }
+        // Standard luma weighting (BT.601)
+        let luma = (0.299 * px[0] as f32 + 0.587 * px[1] as f32 + 0.114 * px[2] as f32).round();
+        out[i] = luma.clamp(0.0, 255.0) as u8;
+    }
+    out
+}
+
+fn encode_jpeg_q72(img: &RgbaImage) -> Result<(Vec<u8>, f64), String> {
+    let t0 = Instant::now();
+    let preview = if img.width() > 960 {
+        let new_h = ((img.height() as f64) * (960.0 / img.width() as f64)).round() as u32;
+        image::imageops::resize(img, 960, new_h, FilterType::Triangle)
+    } else {
+        img.clone()
+    };
+    let rgb = image::DynamicImage::ImageRgba8(preview).to_rgb8();
+    let mut out = Vec::with_capacity(64 * 1024);
+    let mut enc = JpegEncoder::new_with_quality(&mut out, 72);
+    enc.encode_image(&rgb)
+        .map_err(|e| format!("JPEG encode failed: {e}"))?;
+    Ok((out, t0.elapsed().as_secs_f64() * 1000.0))
+}
+
+/// Persistent zero-flicker WGC monitor stream for Adaptive Vision.
+/// Keeps ONE `GraphicsCaptureSession` open so Windows never flickers its border,
+/// and only encodes JPEG frames when `armed` or `capture_requested` is set (0% idle CPU).
 pub struct LiveScreenStream {
-    latest_b64: std::sync::Arc<Mutex<Option<(u32, u32, String)>>>,
+    armed: Arc<AtomicBool>,
+    capture_requested: Arc<AtomicBool>,
+    latest_frame: Arc<Mutex<Option<LiveFrame>>>,
     stop_tx: mpsc::Sender<()>,
 }
 
 impl LiveScreenStream {
     pub fn start_primary_monitor() -> Result<Self, String> {
-        let latest_b64 = std::sync::Arc::new(Mutex::new(None));
-        let latest_bg = std::sync::Arc::clone(&latest_b64);
+        let armed = Arc::new(AtomicBool::new(false));
+        let capture_requested = Arc::new(AtomicBool::new(false));
+        let latest_frame: Arc<Mutex<Option<LiveFrame>>> = Arc::new(Mutex::new(None));
+
+        let armed_bg = Arc::clone(&armed);
+        let req_bg = Arc::clone(&capture_requested);
+        let latest_bg = Arc::clone(&latest_frame);
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
 
@@ -297,38 +347,47 @@ impl LiveScreenStream {
                 if stop_rx.try_recv().is_ok() {
                     break;
                 }
-                if last_encoded.elapsed() >= Duration::from_millis(950) {
+                let force = req_bg.load(Ordering::SeqCst);
+                let should_poll = force
+                    || (armed_bg.load(Ordering::SeqCst)
+                        && last_encoded.elapsed() >= Duration::from_millis(320));
+
+                if should_poll {
                     if let Ok(frame) = frame_pool.TryGetNextFrame() {
                         if let Ok(surface) = frame.Surface() {
                             if let Ok(access) = surface.cast::<IDirect3DDxgiInterfaceAccess>() {
                                 if let Ok(tex) = unsafe { access.GetInterface::<ID3D11Texture2D>() } {
                                     if let Ok((w, h, rgba)) = read_texture_rgba(&d3d_device, &tex) {
                                         if let Some(img) = RgbaImage::from_raw(w, h, rgba) {
-                                            let preview = if w > 960 {
-                                                let new_h = ((h as f64) * (960.0 / w as f64)).round() as u32;
-                                                image::imageops::resize(&img, 960, new_h, FilterType::Triangle)
-                                            } else {
-                                                img
-                                            };
-                                            let mut png_bytes = Vec::new();
-                                            if preview
-                                                .write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
-                                                .is_ok()
+                                            let thumb = compute_thumbnail(&img);
+                                            if let Ok((jpeg_bytes, encode_ms)) = encode_jpeg_q72(&img)
                                             {
-                                                let b64 = BASE64.encode(png_bytes);
+                                                let jpeg_len = jpeg_bytes.len();
+                                                let jpeg_b64 = BASE64.encode(jpeg_bytes);
                                                 if let Ok(mut g) = latest_bg.lock() {
-                                                    *g = Some((w, h, b64));
+                                                    *g = Some(LiveFrame {
+                                                        width: w,
+                                                        height: h,
+                                                        jpeg_bytes: jpeg_len,
+                                                        jpeg_b64,
+                                                        thumb,
+                                                        encode_ms,
+                                                    });
                                                 }
                                                 last_encoded = Instant::now();
+                                                req_bg.store(false, Ordering::SeqCst);
                                             }
                                         }
                                     }
                                 }
                             }
                         }
+                    } else if force {
+                        // Screen is static so WGC had no new frame; clear request so caller can reuse cached frame.
+                        req_bg.store(false, Ordering::SeqCst);
                     }
                 }
-                thread::sleep(Duration::from_millis(80));
+                thread::sleep(Duration::from_millis(60));
             }
 
             let _ = session.Close();
@@ -340,13 +399,24 @@ impl LiveScreenStream {
             .map_err(|_| "Live screen stream timed out during init".to_string())??;
 
         Ok(Self {
-            latest_b64,
+            armed,
+            capture_requested,
+            latest_frame,
             stop_tx,
         })
     }
 
-    pub fn take_latest(&self) -> Option<(u32, u32, String)> {
-        self.latest_b64.lock().ok()?.take()
+    pub fn set_armed(&self, value: bool) {
+        self.armed.store(value, Ordering::SeqCst);
+    }
+
+    pub fn request_immediate(&self) {
+        self.capture_requested.store(true, Ordering::SeqCst);
+    }
+
+    /// Returns a clone of the most recent valid JPEG frame (so static screens still work for turn-0 snapshots).
+    pub fn latest(&self) -> Option<LiveFrame> {
+        self.latest_frame.lock().ok()?.clone()
     }
 }
 

@@ -34,6 +34,8 @@ export default function App() {
   const [prompt, setPrompt] = useState("");
   const [state, setState] = useState<StateSnapshot>({
     status: "idle",
+    activity: "idle",
+    micMuted: false,
     reason: null,
     lastCaptureMs: null,
     lastStopLatencyMs: null,
@@ -50,8 +52,12 @@ export default function App() {
   const [modelId, setModelId] = useState("gemini-4-live");
   const [liveScreen, setLiveScreen] = useState(true);
   const [mics, setMics] = useState<string[]>([]);
+  const [speakers, setSpeakers] = useState<string[]>([]);
   const [selectedMic, setSelectedMic] = useState<string>(
     () => window.localStorage.getItem("skypilot.mic") || "",
+  );
+  const [selectedSpeaker, setSelectedSpeaker] = useState<string>(
+    () => window.localStorage.getItem("skypilot.speaker") || "",
   );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -104,10 +110,21 @@ export default function App() {
     }
   }, []);
 
-  const expandToPill = useCallback(() => {
-    clearCollapseTimer();
-    setCollapsed(false);
-  }, [clearCollapseTimer]);
+  const expandToPill = useCallback(
+    (forceClick = false) => {
+      // Avoid accidental orb expansion when the agent's own cursor passes over it mid-task.
+      if (
+        !forceClick &&
+        collapsed &&
+        (state.activity === "working" || state.activity === "speaking")
+      ) {
+        return;
+      }
+      clearCollapseTimer();
+      setCollapsed(false);
+    },
+    [clearCollapseTimer, collapsed, state.activity],
+  );
 
   const scheduleCollapse = useCallback(() => {
     clearCollapseTimer();
@@ -130,6 +147,7 @@ export default function App() {
         invoke<WindowInfo[]>("list_windows").then(setWindows).catch(() => {});
         invoke<WindowInfo | null>("get_active_window").then(setActiveWin).catch(() => {});
         invoke<string[]>("list_mics").then(setMics).catch(() => {});
+    invoke<string[]>("list_speakers").then(setSpeakers).catch(() => {});
       } else {
         await resizeForMode("pill");
       }
@@ -154,6 +172,7 @@ export default function App() {
     invoke<StateSnapshot>("get_state").then(setState).catch(() => {});
     invoke<boolean>("has_gemini_api_key").then(setHasKey).catch(() => {});
     invoke<string[]>("list_mics").then(setMics).catch(() => {});
+    invoke<string[]>("list_speakers").then(setSpeakers).catch(() => {});
     resizeForMode("pill", true);
 
     const unlistenPromise = listen<StateSnapshot>("skypilot://state", (ev) => {
@@ -247,6 +266,7 @@ export default function App() {
         modelId,
         liveScreen,
         micName: selectedMic || null,
+        speakerName: selectedSpeaker || null,
       });
     } catch (err) {
       setError(String(err));
@@ -413,13 +433,40 @@ export default function App() {
                     </option>
                   ))}
                 </select>
+                <select
+                  className="input-field"
+                  value={selectedSpeaker}
+                  onChange={(e) => {
+                    setSelectedSpeaker(e.target.value);
+                    window.localStorage.setItem("skypilot.speaker", e.target.value);
+                  }}
+                >
+                  <option value="">System default speaker</option>
+                  {speakers.map((s) => (
+                    <option key={s} value={s}>
+                      {s}
+                    </option>
+                  ))}
+                </select>
+                <label className="meta" style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={state.micMuted}
+                    onChange={(e) =>
+                      invoke<StateSnapshot>("set_mic_muted", { muted: e.target.checked })
+                        .then(setState)
+                        .catch(() => {})
+                    }
+                  />
+                  <span>Mute microphone</span>
+                </label>
                 <label className="meta" style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
                   <input
                     type="checkbox"
                     checked={liveScreen}
                     onChange={(e) => setLiveScreen(e.target.checked)}
                   />
-                  <span>Live screen vision (1 FPS WGC stream)</span>
+                  <span>Adaptive vision (JPEG · 0 FPS idle · burst on task)</span>
                 </label>
                 <div className="row">
                   <button className="btn btn-dark" disabled={!apiKeyInput.trim()} onClick={handleSaveKey}>
@@ -616,10 +663,10 @@ export default function App() {
 
       <form
         className={`morph-pill ${isOpen ? "open" : ""} ${state.status}`}
-        onMouseEnter={expandToPill}
+        onMouseEnter={() => expandToPill(false)}
         onMouseLeave={scheduleCollapse}
         onClick={() => {
-          if (!isOpen) expandToPill();
+          if (!isOpen) expandToPill(true);
         }}
         onSubmit={handleActionClick}
         onContextMenu={(e) => {
@@ -651,8 +698,8 @@ export default function App() {
             }}
           />
           <div
-            className={`dots ${state.status}`}
-            title={`Right-click or Ctrl+, for settings · ${hotkeyLabel} to hide`}
+            className={`dots ${state.activity}`}
+            title={`State: ${state.activity} · Right-click or Ctrl+, for settings · ${hotkeyLabel} to hide`}
             onClick={(e) => {
               e.stopPropagation();
               toggleExpanded();

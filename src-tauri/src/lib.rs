@@ -8,6 +8,7 @@ mod safety;
 mod state;
 mod telemetry;
 mod uia;
+mod vision_policy;
 mod windows_api;
 
 use capture::CaptureResult;
@@ -213,12 +214,24 @@ fn list_mics() -> Vec<String> {
 }
 
 #[tauri::command]
+fn list_speakers() -> Vec<String> {
+    audio::list_output_devices()
+}
+
+#[tauri::command]
+fn set_mic_muted(ctx: State<'_, AppCtx>, muted: bool) -> StateSnapshot {
+    ctx.shared.set_mic_muted(muted);
+    ctx.shared.snapshot()
+}
+
+#[tauri::command]
 fn run_agent_prompt(
     ctx: State<'_, AppCtx>,
     prompt: Option<String>,
     model_id: Option<String>,
     live_screen: Option<bool>,
     mic_name: Option<String>,
+    speaker_name: Option<String>,
 ) -> Result<bool, String> {
     let model = model_id.unwrap_or_else(|| "gemini-4-live".to_string());
     let stream_video = live_screen.unwrap_or(true);
@@ -230,6 +243,7 @@ fn run_agent_prompt(
         model,
         stream_video,
         mic_name,
+        speaker_name,
     )?;
     Ok(reused)
 }
@@ -392,6 +406,8 @@ pub fn run() {
             get_traces,
             clear_traces,
             list_mics,
+            list_speakers,
+            set_mic_muted,
             run_agent_prompt,
             run_notepad_smoke_test
         ])

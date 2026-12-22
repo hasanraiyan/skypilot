@@ -30,6 +30,31 @@ impl SessionStatus {
     }
 }
 
+/// Fine-grained visual indicator state for the 4 dots on the Skydive pill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentActivity {
+    Idle = 0,
+    Listening = 1,
+    Working = 2,
+    Speaking = 3,
+    Paused = 4,
+    Stopped = 5,
+}
+
+impl AgentActivity {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Listening,
+            2 => Self::Working,
+            3 => Self::Speaking,
+            4 => Self::Paused,
+            5 => Self::Stopped,
+            _ => Self::Idle,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActionLogEntry {
@@ -42,6 +67,8 @@ pub struct ActionLogEntry {
 #[serde(rename_all = "camelCase")]
 pub struct StateSnapshot {
     pub status: SessionStatus,
+    pub activity: AgentActivity,
+    pub mic_muted: bool,
     pub reason: Option<String>,
     pub last_capture_ms: Option<f64>,
     pub last_stop_latency_ms: Option<f64>,
@@ -58,6 +85,8 @@ struct InnerState {
 
 pub struct SharedState {
     status_code: AtomicU8,
+    activity_code: AtomicU8,
+    pub mic_muted: Arc<AtomicBool>,
     /// Fast lock-free flag checked before every injected input event.
     pub cancel_requested: AtomicBool,
     /// True only while SkyPilot is physically injecting mouse/keyboard events.
@@ -69,6 +98,8 @@ impl SharedState {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
             status_code: AtomicU8::new(SessionStatus::Idle as u8),
+            activity_code: AtomicU8::new(AgentActivity::Idle as u8),
+            mic_muted: Arc::new(AtomicBool::new(false)),
             cancel_requested: AtomicBool::new(false),
             injecting_input: AtomicBool::new(false),
             inner: Mutex::new(InnerState {
@@ -91,8 +122,46 @@ impl SharedState {
         SessionStatus::from_u8(self.status_code.load(Ordering::SeqCst))
     }
 
+    pub fn activity(&self) -> AgentActivity {
+        AgentActivity::from_u8(self.activity_code.load(Ordering::SeqCst))
+    }
+
     pub fn is_active(&self) -> bool {
         self.status() == SessionStatus::Active && !self.cancel_requested.load(Ordering::SeqCst)
+    }
+
+    pub fn set_activity(&self, activity: AgentActivity) {
+        let prev = self.activity_code.swap(activity as u8, Ordering::SeqCst);
+        if prev == activity as u8 {
+            return;
+        }
+        let (snapshot, handle) = {
+            let inner = self.inner.lock().unwrap();
+            (self.build_snapshot_locked(&inner), inner.app_handle.clone())
+        };
+        if let Some(app) = handle {
+            let _ = app.emit("skypilot://state", snapshot);
+        }
+    }
+
+    pub fn set_mic_muted(&self, muted: bool) {
+        self.mic_muted.store(muted, Ordering::SeqCst);
+        let (snapshot, handle) = {
+            let mut inner = self.inner.lock().unwrap();
+            push_log_locked(
+                &mut inner.logs,
+                "info",
+                if muted {
+                    "Microphone muted".to_string()
+                } else {
+                    "Microphone unmuted".to_string()
+                },
+            );
+            (self.build_snapshot_locked(&inner), inner.app_handle.clone())
+        };
+        if let Some(app) = handle {
+            let _ = app.emit("skypilot://state", snapshot);
+        }
     }
 
     pub fn transition(
@@ -104,6 +173,15 @@ impl SharedState {
         self.status_code.store(new_status as u8, Ordering::SeqCst);
         self.cancel_requested
             .store(new_status != SessionStatus::Active, Ordering::SeqCst);
+
+        let default_activity = match new_status {
+            SessionStatus::Active => AgentActivity::Listening,
+            SessionStatus::Paused => AgentActivity::Paused,
+            SessionStatus::Stopped => AgentActivity::Stopped,
+            SessionStatus::Idle => AgentActivity::Idle,
+        };
+        self.activity_code
+            .store(default_activity as u8, Ordering::SeqCst);
 
         let (snapshot, handle) = {
             let mut inner = self.inner.lock().unwrap();
@@ -122,7 +200,7 @@ impl SharedState {
                 None => format!("Session → {:?}", new_status),
             };
             push_log_locked(&mut inner.logs, level, msg);
-            (build_snapshot_locked(new_status, &inner), inner.app_handle.clone())
+            (self.build_snapshot_locked(&inner), inner.app_handle.clone())
         };
 
         if let Some(app) = handle {
@@ -134,10 +212,7 @@ impl SharedState {
         let (snapshot, handle) = {
             let mut inner = self.inner.lock().unwrap();
             inner.last_capture_ms = Some(ms);
-            (
-                build_snapshot_locked(self.status(), &inner),
-                inner.app_handle.clone(),
-            )
+            (self.build_snapshot_locked(&inner), inner.app_handle.clone())
         };
         if let Some(app) = handle {
             let _ = app.emit("skypilot://state", snapshot);
@@ -148,10 +223,7 @@ impl SharedState {
         let (snapshot, handle) = {
             let mut inner = self.inner.lock().unwrap();
             push_log_locked(&mut inner.logs, level, message.into());
-            (
-                build_snapshot_locked(self.status(), &inner),
-                inner.app_handle.clone(),
-            )
+            (self.build_snapshot_locked(&inner), inner.app_handle.clone())
         };
         if let Some(app) = handle {
             let _ = app.emit("skypilot://state", snapshot);
@@ -160,7 +232,19 @@ impl SharedState {
 
     pub fn snapshot(&self) -> StateSnapshot {
         let inner = self.inner.lock().unwrap();
-        build_snapshot_locked(self.status(), &inner)
+        self.build_snapshot_locked(&inner)
+    }
+
+    fn build_snapshot_locked(&self, inner: &InnerState) -> StateSnapshot {
+        StateSnapshot {
+            status: self.status(),
+            activity: self.activity(),
+            mic_muted: self.mic_muted.load(Ordering::SeqCst),
+            reason: inner.reason.clone(),
+            last_capture_ms: inner.last_capture_ms,
+            last_stop_latency_ms: inner.last_stop_latency_ms,
+            logs: inner.logs.iter().cloned().collect(),
+        }
     }
 }
 
@@ -173,7 +257,10 @@ fn audit_log_path() -> Option<PathBuf> {
 
 fn append_audit_file(timestamp_ms: u128, level: &str, message: &str) {
     // Redact anything that looks like a key/secret before writing to disk.
-    if message.contains("AQ.") || message.contains("AIza") || message.to_lowercase().contains("apikey=") {
+    if message.contains("AQ.")
+        || message.contains("AIza")
+        || message.to_lowercase().contains("apikey=")
+    {
         return;
     }
     if let Some(path) = audit_log_path() {
@@ -197,14 +284,4 @@ fn push_log_locked(logs: &mut VecDeque<ActionLogEntry>, level: &str, message: St
         level: level.to_string(),
         message,
     });
-}
-
-fn build_snapshot_locked(status: SessionStatus, inner: &InnerState) -> StateSnapshot {
-    StateSnapshot {
-        status,
-        reason: inner.reason.clone(),
-        last_capture_ms: inner.last_capture_ms,
-        last_stop_latency_ms: inner.last_stop_latency_ms,
-        logs: inner.logs.iter().cloned().collect(),
-    }
 }

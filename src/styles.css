@@ -166,17 +166,38 @@ body,
 }
 
 .dots.idle span {
-  opacity: 0.45;
+  opacity: 0.42;
 }
 
-.dots.active span {
+/* Listening: calm slow breathing glow */
+.dots.listening span {
+  background: #10b981;
+  opacity: 0.85;
+  animation: listen-breathe 1.9s ease-in-out infinite;
+}
+.dots.listening span:nth-child(2) { animation-delay: 0.18s; }
+.dots.listening span:nth-child(3) { animation-delay: 0.36s; }
+.dots.listening span:nth-child(4) { animation-delay: 0.54s; }
+
+/* Working (running tools): crisp fast shimmer */
+.dots.working span {
+  background: #2563eb;
+  opacity: 1;
+  animation: work-wave 0.65s ease-in-out infinite;
+}
+.dots.working span:nth-child(2) { animation-delay: 0.08s; }
+.dots.working span:nth-child(3) { animation-delay: 0.16s; }
+.dots.working span:nth-child(4) { animation-delay: 0.24s; }
+
+/* Speaking: lively voice waveform */
+.dots.speaking span {
   background: #111827;
   opacity: 1;
-  animation: pulse 1s ease-in-out infinite;
+  animation: speak-wave 0.85s ease-in-out infinite;
 }
-.dots.active span:nth-child(2) { animation-delay: 0.12s; }
-.dots.active span:nth-child(3) { animation-delay: 0.24s; }
-.dots.active span:nth-child(4) { animation-delay: 0.36s; }
+.dots.speaking span:nth-child(2) { animation-delay: 0.14s; }
+.dots.speaking span:nth-child(3) { animation-delay: 0.28s; }
+.dots.speaking span:nth-child(4) { animation-delay: 0.42s; }
 
 .dots.paused span {
   background: var(--warn);
@@ -188,9 +209,19 @@ body,
   opacity: 0.9;
 }
 
-@keyframes pulse {
+@keyframes listen-breathe {
+  0%, 100% { height: 3px; opacity: 0.45; }
+  50% { height: 6px; opacity: 1; }
+}
+
+@keyframes work-wave {
+  0%, 100% { height: 3px; opacity: 0.4; }
+  50% { height: 9px; opacity: 1; }
+}
+
+@keyframes speak-wave {
   0%, 100% { height: 3px; }
-  50% { height: 11px; }
+  50% { height: 12px; }
 }
 
 /* Single clean circular action button */
