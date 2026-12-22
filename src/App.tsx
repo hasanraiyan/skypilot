@@ -71,30 +71,25 @@ export default function App() {
   const PILL_H = 68;
   const PANEL_H = 460;
 
-  const resizeForMode = useCallback(async (mode: "pill" | "panel", dockBottom = false) => {
+  const resizeForMode = useCallback(async (mode: "pill" | "panel", dockTop = false) => {
     try {
       const win = getCurrentWindow();
       const [pos, mon] = await Promise.all([win.outerPosition(), currentMonitor()]);
       const scale = mon?.scaleFactor || 1;
       const targetH = mode === "panel" ? PANEL_H : PILL_H;
 
-      // Dock cleanly at bottom-center above the taskbar on startup.
-      if (dockBottom && mon) {
+      // Dock cleanly at top-center on startup.
+      if (dockTop && mon) {
         const physW = Math.round(PILL_W * scale);
-        const physH = Math.round(targetH * scale);
         const x = mon.position.x + Math.round((mon.size.width - physW) / 2);
-        const y = mon.position.y + mon.size.height - Math.round(62 * scale) - physH;
+        const y = mon.position.y + Math.round(12 * scale);
         await win.setSize(new LogicalSize(PILL_W, targetH));
         await win.setPosition(new PhysicalPosition(x, y));
         return;
       }
 
-      // Keep bottom edge pinned so toast/panel grow UPWARD above the pill
-      // and never overlap the Windows taskbar.
-      const prevSize = await win.outerSize();
-      const prevLogicalH = Math.round(prevSize.height / scale);
-      const deltaPhys = Math.round((targetH - prevLogicalH) * scale);
-      let newY = pos.y - deltaPhys;
+      // Keep top edge pinned so the panel expands DOWNWARD below the pill.
+      let newY = pos.y;
       if (mon) {
         const workBottom = mon.position.y + mon.size.height - Math.round(62 * scale);
         const physH = Math.round(targetH * scale);
