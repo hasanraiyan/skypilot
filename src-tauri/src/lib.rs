@@ -3,6 +3,7 @@ mod audio;
 mod capture;
 mod credentials;
 mod input;
+mod loop_guard;
 mod policy;
 mod safety;
 mod state;

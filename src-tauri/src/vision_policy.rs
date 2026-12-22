@@ -69,6 +69,7 @@ impl AdaptiveVisionController {
         }
     }
 
+    #[cfg(test)]
     pub fn state(&self) -> VisionState {
         self.state
     }

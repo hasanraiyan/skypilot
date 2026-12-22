@@ -150,6 +150,36 @@ pub fn inspect_window(hwnd: isize, max_elements: usize, budget_ms: u64) -> Resul
     })
 }
 
+/// Computes a token-efficient delta diff between previous and current compact UIA rows.
+/// Returns `(is_delta, text)` — sends only `+added / -removed` lines when >= 60% unchanged.
+pub fn format_delta_or_full(prev_lines: &[String], cur_lines: &[String]) -> (bool, String) {
+    if prev_lines.is_empty() || cur_lines.is_empty() {
+        return (false, cur_lines.join("\n"));
+    }
+    let prev_set: std::collections::HashSet<&str> = prev_lines.iter().map(|s| s.as_str()).collect();
+    let cur_set: std::collections::HashSet<&str> = cur_lines.iter().map(|s| s.as_str()).collect();
+    let unchanged = cur_set.intersection(&prev_set).count();
+    if unchanged * 5 < cur_set.len() * 3 {
+        // Screen changed substantially; full list is clearer & shorter than a huge diff.
+        return (false, cur_lines.join("\n"));
+    }
+    let mut out = Vec::new();
+    for line in cur_lines {
+        if !prev_set.contains(line.as_str()) {
+            out.push(format!("+{line}"));
+        }
+    }
+    for line in prev_lines {
+        if !cur_set.contains(line.as_str()) {
+            out.push(format!("-{line}"));
+        }
+    }
+    if out.is_empty() {
+        return (true, "(no UI changes)".to_string());
+    }
+    (true, out.join("\n"))
+}
+
 /// Token-efficient UIA summary (~6–8× smaller than verbose JSON).
 /// Format per line: `idx|type|name|cx,cy|I` (where `I` = supports InvokePattern).
 /// Includes center coordinates directly so the model never wastes tokens doing box math.

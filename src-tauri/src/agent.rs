@@ -1,5 +1,6 @@
 use crate::{
-    audio, capture, credentials, input, policy, state, telemetry, uia, vision_policy, windows_api,
+    audio, capture, credentials, input, loop_guard, policy, state, telemetry, uia, vision_policy,
+    windows_api,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -364,6 +365,15 @@ fn tool_declarations() -> Value {
                 }
             },
             {
+                "name": "click_id",
+                "description": "Clicks an element by numeric id from the latest inspect_uia output (preferred over guessing x,y). Tries UIA Invoke first, then smooth click at its center.",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": { "id": { "type": "INTEGER" } },
+                    "required": ["id"]
+                }
+            },
+            {
                 "name": "wait_ms",
                 "description": "Waits 100–5000 ms for a page or app to finish loading.",
                 "parameters": {
@@ -374,23 +384,6 @@ fn tool_declarations() -> Value {
             }
         ]
     }])
-}
-
-fn is_mutating_or_nav_tool(name: &str) -> bool {
-    matches!(
-        name,
-        "launch_app"
-            | "open_url"
-            | "focus_window"
-            | "invoke_element"
-            | "click_at"
-            | "drag_mouse"
-            | "scroll"
-            | "type_text"
-            | "press_key"
-            | "hotkey"
-            | "wait_ms"
-    )
 }
 
 fn compact_windows_list() -> String {
@@ -406,6 +399,55 @@ fn compact_windows_list() -> String {
         .join("\n")
 }
 
+/// Exact post-tool screenshot policy:
+/// Returns `Some(settle_ms)` for visual/state-changing tools so Gemini receives a fresh JPEG
+/// synchronously right after `toolResponse`, and `None` for read-only/volume tools (0 wasted tokens).
+fn post_action_settle_ms(name: &str, args: &Value) -> Option<u64> {
+    match name {
+        "click_at" | "click_id" => Some(180),
+        "drag_mouse" => Some(150),
+        "invoke_element" => Some(220),
+        "scroll" => Some(160),
+        "focus_window" => Some(120),
+        "launch_app" => Some(180),
+        "open_url" => Some(750),
+        "hotkey" => Some(200),
+        "press_key" => {
+            let k = args
+                .get("key")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_lowercase();
+            // Skip pure volume/mute keys — screen does not change.
+            if matches!(k.as_str(), "volup" | "volume_up" | "voldown" | "volume_down" | "mute" | "volume_mute") {
+                None
+            } else {
+                Some(180)
+            }
+        }
+        _ => None,
+    }
+}
+
+struct SessionToolState {
+    loop_guard: loop_guard::LoopGuard,
+    last_uia_hwnd: Option<isize>,
+    last_uia_elements: Vec<uia::UiaElementInfo>,
+    last_uia_lines: Vec<String>,
+}
+
+impl SessionToolState {
+    fn new() -> Self {
+        Self {
+            loop_guard: loop_guard::LoopGuard::new(),
+            last_uia_hwnd: None,
+            last_uia_elements: Vec::new(),
+            last_uia_lines: Vec::new(),
+        }
+    }
+}
+
 fn active_window_summary() -> Value {
     match windows_api::get_active_window() {
         Some(w) => json!({ "hwnd": w.hwnd, "title": w.title, "proc": w.process_name }),
@@ -416,6 +458,7 @@ fn active_window_summary() -> Value {
 fn execute_tool(
     state: &SharedState,
     live_stream: Option<&capture::LiveScreenStream>,
+    tool_state: &mut SessionToolState,
     name: &str,
     args: &Value,
 ) -> (Value, Option<(&'static str, String)>) {
@@ -540,16 +583,62 @@ fn execute_tool(
         "inspect_uia" => {
             let hwnd = args.get("hwnd").and_then(|v| v.as_i64()).unwrap_or(0) as isize;
             match uia::inspect_window(hwnd, 35, 350) {
-                Ok(snap) => (
-                    json!({
-                        "ok": true,
-                        "fmt": "idx|type|name|cx,cy|I",
-                        "count": snap.element_count,
-                        "rows": uia::format_compact(&snap, 35)
-                    }),
+                Ok(snap) => {
+                    let compact = uia::format_compact(&snap, 35);
+                    let cur_lines: Vec<String> = if compact.is_empty() {
+                        Vec::new()
+                    } else {
+                        compact.lines().map(|s| s.to_string()).collect()
+                    };
+                    let (is_delta, payload_rows) = if tool_state.last_uia_hwnd == Some(hwnd) {
+                        uia::format_delta_or_full(&tool_state.last_uia_lines, &cur_lines)
+                    } else {
+                        (false, compact)
+                    };
+                    tool_state.last_uia_hwnd = Some(hwnd);
+                    tool_state.last_uia_elements = snap.elements;
+                    tool_state.last_uia_lines = cur_lines;
+                    (
+                        json!({
+                            "ok": true,
+                            "delta": is_delta,
+                            "fmt": "idx|type|name|cx,cy|I (use click_id(idx))",
+                            "count": snap.element_count,
+                            "rows": payload_rows
+                        }),
+                        None,
+                    )
+                }
+                Err(e) => (json!({ "ok": false, "error": e }), None),
+            }
+        }
+        "click_id" => {
+            let id = args.get("id").and_then(|v| v.as_u64()).unwrap_or(usize::MAX as u64) as usize;
+            let Some(hwnd) = tool_state.last_uia_hwnd else {
+                return (json!({ "ok": false, "error": "Call inspect_uia first before click_id." }), None);
+            };
+            let Some(el) = tool_state.last_uia_elements.get(id).cloned() else {
+                return (json!({ "ok": false, "error": format!("Element id {id} not found in latest inspect_uia.") }), None);
+            };
+            let cx = el.x + el.width / 2;
+            let cy = el.y + el.height / 2;
+            match uia::invoke_by_name(hwnd, el.name.clone(), el.control_type.clone()) {
+                Ok(msg) => (
+                    json!({ "ok": true, "id": id, "detail": msg, "active": active_window_summary() }),
                     None,
                 ),
-                Err(e) => (json!({ "ok": false, "error": e }), None),
+                Err(_) => match input::click_at(state, cx, cy) {
+                    Ok(_) => (
+                        json!({
+                            "ok": true,
+                            "id": id,
+                            "detail": format!("Smooth-clicked #{id} '{}' at ({cx},{cy})", el.name),
+                            "active": active_window_summary()
+                        }),
+                        None,
+                    ),
+                    Err(e) => (json!({ "ok": false, "error": e }), None),
+                },
             }
         }
         "invoke_element" => {
@@ -824,6 +913,7 @@ async fn run_persistent_loop(
     };
 
     let mut vision = AdaptiveVisionController::new();
+    let mut tool_state = SessionToolState::new();
     let mut setup_ready = false;
     let mut logged_first_mic = false;
     let mut logged_first_frame = false;
@@ -910,6 +1000,7 @@ async fn run_persistent_loop(
                     match vad_ev {
                         audio::VadEvent::SpeechStarted => {
                             user_hearing = true;
+                            tool_state.loop_guard.reset();
                             shared.set_activity(AgentActivity::Listening);
                             last_activity = Instant::now();
                             user_turn_since_reply = true;
@@ -964,6 +1055,7 @@ async fn run_persistent_loop(
                         } else {
                             user_turn_since_reply = true;
                             suppressing_repeat = false;
+                            tool_state.loop_guard.reset();
                             // Arm 1 fresh JPEG snapshot immediately on text command!
                             if live_screen {
                                 vision.on_task_trigger(Instant::now());
@@ -1114,21 +1206,30 @@ async fn run_persistent_loop(
                     if let Some(calls) = tool_call.get("functionCalls").and_then(|v| v.as_array()) {
                         let mut responses = Vec::new();
                         let mut frames = Vec::new();
-                        let mut saw_nav_or_mut = false;
+                        let mut sync_settle_ms: Option<u64> = None;
                         for call in calls {
                             let id = call.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
                             let name = call.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
                             let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
-                            if is_mutating_or_nav_tool(&name) {
-                                saw_nav_or_mut = true;
+                            if let Some(ms) = post_action_settle_ms(&name, &args) {
+                                sync_settle_ms = Some(sync_settle_ms.map_or(ms, |cur| cur.max(ms)));
                             }
                             if name == "capture_screen" && live_screen {
                                 vision.on_task_trigger(Instant::now());
                             }
+                            if let Some(loop_warn) = tool_state.loop_guard.check_and_record(&name, &args) {
+                                shared.log("warn", loop_warn.clone());
+                                responses.push(json!({
+                                    "id": id,
+                                    "name": name,
+                                    "response": { "ok": false, "error": loop_warn }
+                                }));
+                                continue;
+                            }
                             shared.log("info", format!("Agent → {name}"));
                             let span_start = telemetry::now_ms();
                             let span_timer = Instant::now();
-                            let (result, img) = execute_tool(&shared, live_stream.as_ref(), &name, &args);
+                            let (result, img) = execute_tool(&shared, live_stream.as_ref(), &mut tool_state, &name, &args);
                             let ok = result.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
                             let detail = if ok {
                                 "ok".to_string()
@@ -1156,6 +1257,26 @@ async fn run_persistent_loop(
                             }
                             responses.push(json!({ "id": id, "name": name, "response": result }));
                         }
+
+                        // Synchronous post-tool screenshot: attach fresh JPEG RIGHT WITH toolResponse
+                        // for visual/state-changing tools so the model never reasons on stale UI!
+                        if live_screen && frames.is_empty() {
+                            if let Some(settle_ms) = sync_settle_ms {
+                                if let Some(ref stream) = live_stream {
+                                    stream.set_armed(true);
+                                    tokio::time::sleep(Duration::from_millis(settle_ms)).await;
+                                    stream.request_immediate();
+                                    tokio::time::sleep(Duration::from_millis(70)).await;
+                                    if let Some(frame) = stream.latest() {
+                                        shared.set_last_capture_ms(frame.encode_ms);
+                                        frames.push(("image/jpeg", frame.jpeg_b64));
+                                    }
+                                    // Keep Adaptive Vision armed briefly in case UI is still settling.
+                                    vision.on_tool_finished(Instant::now());
+                                }
+                            }
+                        }
+
                         let reply = json!({ "toolResponse": { "functionResponses": responses } });
                         let _ = write.send(Message::Text(reply.to_string())).await;
                         for (mime, b64) in frames {
@@ -1165,12 +1286,6 @@ async fn run_persistent_loop(
                                 }
                             });
                             let _ = write.send(Message::Text(frame_msg.to_string())).await;
-                        }
-                        if live_screen && saw_nav_or_mut {
-                            vision.on_tool_finished(Instant::now());
-                            if let Some(ref stream) = live_stream {
-                                stream.set_armed(true);
-                            }
                         }
                     }
                     shared.set_activity(AgentActivity::Listening);
