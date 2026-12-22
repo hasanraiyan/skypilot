@@ -45,7 +45,7 @@ impl LoopGuard {
             .count();
         if consecutive >= REPEAT_LIMIT {
             return Some(format!(
-                "Loop detected: '{name}' was called {consecutive}x in a row with identical args. Stop repeating and switch strategy (e.g. set_window_state, click_id, hotkey, or ask the user)."
+                "Loop detected: '{name}' was called {consecutive}x in a row with identical args. Stop repeating, inspect the fresh screenshot, and try a different approach or ask the user."
             ));
         }
 
@@ -58,7 +58,7 @@ impl LoopGuard {
                 });
                 if tail_matches {
                     return Some(format!(
-                        "Cycle loop detected: repeating {period}-step tool sequence ending in '{name}'. Stop retrying this pattern and switch to a native API tool (like set_window_state / open_url) or explain the blocker once."
+                        "Cycle loop detected: repeating {period}-step tool sequence ending in '{name}'. Stop retrying this pattern, inspect the fresh screenshot, and switch strategy or explain the blocker once."
                     ));
                 }
             }

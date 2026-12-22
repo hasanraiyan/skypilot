@@ -6,6 +6,7 @@ mod input;
 mod loop_guard;
 mod policy;
 mod safety;
+mod session_recorder;
 mod state;
 mod telemetry;
 mod tool_registry;

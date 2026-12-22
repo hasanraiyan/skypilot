@@ -1,6 +1,6 @@
 use crate::{
-    audio, capture, credentials, input, loop_guard, policy, state, telemetry, tool_registry, uia,
-    vision_policy, windows_api,
+    audio, capture, credentials, input, loop_guard, policy, session_recorder, state, telemetry,
+    tool_registry, uia, vision_policy, windows_api,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -728,6 +728,19 @@ async fn run_persistent_loop(
         None
     };
 
+    let recorder = session_recorder::SessionRecorder::start(&model_id);
+    if let Some(dir) = recorder.dir_display() {
+        shared.log("ok", format!("Debug session folder: {dir}"));
+    }
+    recorder.record_event(
+        "session.start",
+        json!({
+            "model": model_id,
+            "liveScreen": live_screen,
+            "activeTools": tool_registry::ACTIVE_TOOLS,
+        }),
+    );
+
     let mut vision = AdaptiveVisionController::new();
     let mut tool_state = SessionToolState::new();
     let mut setup_ready = false;
@@ -803,6 +816,19 @@ async fn run_persistent_loop(
                                         }]
                                     }
                                 });
+                                recorder.record_frame(
+                                    &format!("adaptive_{reason:?}"),
+                                    "image/jpeg",
+                                    &frame.jpeg_b64,
+                                    json!({
+                                        "source": "adaptive_vision",
+                                        "reason": format!("{reason:?}"),
+                                        "width": frame.width,
+                                        "height": frame.height,
+                                        "encodeMs": frame.encode_ms,
+                                        "frameSeq": frame.seq,
+                                    }),
+                                );
                                 let _ = write.send(Message::Text(frame_msg.to_string())).await;
                             }
                         }
@@ -887,6 +913,7 @@ async fn run_persistent_loop(
                                 }
                             });
                             let _ = write.send(Message::Text(msg.to_string())).await;
+                            recorder.record_event("user.text", json!({ "text": text }));
                             shared.log("info", "User sent follow-up in persistent session");
                         }
                     }
@@ -1003,6 +1030,15 @@ async fn run_persistent_loop(
                             "tokens: in={prompt_tok} out={resp_tok} think={think_tok} total={total_tok}"
                         );
                         shared.log("info", summary.clone());
+                        recorder.record_event(
+                            "gemini.usage",
+                            json!({
+                                "in": prompt_tok,
+                                "out": resp_tok,
+                                "think": think_tok,
+                                "total": total_tok,
+                            }),
+                        );
                         tel.record(telemetry::TraceSpan {
                             trace_id: trace_id.clone(),
                             span_id: telemetry::Telemetry::new_span_id(),
@@ -1035,6 +1071,10 @@ async fn run_persistent_loop(
                             }
                             if let Some(loop_warn) = tool_state.loop_guard.check_and_record(&name, &args) {
                                 shared.log("warn", loop_warn.clone());
+                                recorder.record_event(
+                                    "tool.loop_blocked",
+                                    json!({ "name": name, "args": args, "warning": loop_warn }),
+                                );
                                 responses.push(json!({
                                     "id": id,
                                     "name": name,
@@ -1042,11 +1082,23 @@ async fn run_persistent_loop(
                                 }));
                                 continue;
                             }
-                            shared.log("info", format!("Agent → {name}"));
+                            shared.log("info", format!("Agent → {name} {args}"));
+                            recorder.record_event("tool.call", json!({ "id": id, "name": name, "args": args }));
                             let span_start = telemetry::now_ms();
                             let span_timer = Instant::now();
                             let (result, img) = execute_tool(&shared, live_stream.as_ref(), &mut tool_state, &name, &args);
+                            let dur_ms = span_timer.elapsed().as_secs_f64() * 1000.0;
                             let ok = result.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                            recorder.record_event(
+                                "tool.result",
+                                json!({
+                                    "id": id,
+                                    "name": name,
+                                    "ok": ok,
+                                    "durationMs": dur_ms,
+                                    "result": result,
+                                }),
+                            );
                             let detail = if ok {
                                 "ok".to_string()
                             } else {
@@ -1062,13 +1114,13 @@ async fn run_persistent_loop(
                                 parent_span_id: None,
                                 name: format!("tool.{name}"),
                                 start_ms: span_start,
-                                duration_ms: span_timer.elapsed().as_secs_f64() * 1000.0,
+                                duration_ms: dur_ms,
                                 status: if ok { "ok".to_string() } else { "error".to_string() },
                                 detail,
                             });
                             if let Some((mime, b64)) = img {
                                 if !b64.is_empty() {
-                                    frames.push((mime, b64));
+                                    frames.push((format!("tool_{name}"), mime, b64, json!({ "source": "tool_return", "tool": name })));
                                 }
                             }
                             responses.push(json!({ "id": id, "name": name, "response": result }));
@@ -1084,7 +1136,21 @@ async fn run_persistent_loop(
                                     let stream_wait = stream.wait_for_newer(prev_seq, Duration::from_millis(750));
                                     if let Some(frame) = stream_wait {
                                         shared.set_last_capture_ms(frame.encode_ms);
-                                        frames.push(("image/jpeg", frame.jpeg_b64));
+                                        let meta = json!({
+                                            "source": "post_tool_sync",
+                                            "settleMs": settle_ms,
+                                            "prevSeq": prev_seq,
+                                            "frameSeq": frame.seq,
+                                            "width": frame.width,
+                                            "height": frame.height,
+                                            "encodeMs": frame.encode_ms,
+                                        });
+                                        frames.push(("post_tool".to_string(), "image/jpeg", frame.jpeg_b64, meta));
+                                    } else {
+                                        recorder.record_event(
+                                            "vision.missed",
+                                            json!({ "source": "post_tool_sync", "settleMs": settle_ms, "prevSeq": prev_seq }),
+                                        );
                                     }
                                     vision.on_tool_finished(Instant::now());
                                 }
@@ -1093,7 +1159,8 @@ async fn run_persistent_loop(
 
                         let reply = json!({ "toolResponse": { "functionResponses": responses } });
                         let _ = write.send(Message::Text(reply.to_string())).await;
-                        for (mime, b64) in frames {
+                        for (tag, mime, b64, meta) in frames {
+                            recorder.record_frame(&tag, mime, &b64, meta);
                             let frame_msg = json!({
                                 "realtimeInput": {
                                     "mediaChunks": [{ "mimeType": mime, "data": b64 }]
@@ -1126,6 +1193,7 @@ async fn run_persistent_loop(
                                         p.clear();
                                     }
                                     shared.log("warn", "Suppressed duplicate AI reply (no new user turn)");
+                                    recorder.record_event("ai.suppressed_repeat", json!({ "partial": turn_transcript.trim() }));
                                 }
                             }
                         }
@@ -1153,6 +1221,7 @@ async fn run_persistent_loop(
                         turn_transcript.clear();
                         suppressing_repeat = false;
                         shared.log("info", "Barge-in: cleared buffered AI speech");
+                        recorder.record_event("ai.barge_in", json!({}));
                     }
                     if sc.get("turnComplete").and_then(|v| v.as_bool()).unwrap_or(false) {
                         // Drop vision straight back to 0 FPS on turn completion!
@@ -1161,13 +1230,17 @@ async fn run_persistent_loop(
                             stream.set_armed(false);
                         }
                         if !input_transcript.trim().is_empty() {
-                            shared.log("info", format!("Heard: {}", input_transcript.trim()));
+                            let heard = input_transcript.trim().to_string();
+                            shared.log("info", format!("Heard: {heard}"));
+                            recorder.record_event("user.heard", json!({ "text": heard }));
                             input_transcript.clear();
                         }
                         if !turn_transcript.trim().is_empty() {
                             if !suppressing_repeat {
-                                let norm = normalize_transcript(&turn_transcript);
-                                shared.log("ok", format!("AI: {}", turn_transcript.trim()));
+                                let reply_text = turn_transcript.trim().to_string();
+                                let norm = normalize_transcript(&reply_text);
+                                shared.log("ok", format!("AI: {reply_text}"));
+                                recorder.record_event("ai.reply", json!({ "text": reply_text }));
                                 if !norm.is_empty() {
                                     last_spoken = Some((norm, Instant::now()));
                                 }
@@ -1183,6 +1256,7 @@ async fn run_persistent_loop(
     }
 
     let _ = mic_stop_tx.send(());
+    recorder.record_event("session.end", json!({ "outcome": format!("{outcome:?}") }));
     if let Some(ref p) = player {
         p.clear();
     }
