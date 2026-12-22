@@ -200,7 +200,7 @@ async fn run_agent_prompt(
     model_id: Option<String>,
 ) -> Result<String, String> {
     let shared = Arc::clone(&ctx.shared);
-    let model = model_id.unwrap_or_else(|| "gemini-live-1".to_string());
+    let model = model_id.unwrap_or_else(|| "gemini-4-live".to_string());
     agent::run_prompt_session(app, shared, prompt, model).await
 }
 

@@ -45,7 +45,7 @@ export default function App() {
   const [uiaSnap, setUiaSnap] = useState<UiaSnapshot | null>(null);
   const [hasKey, setHasKey] = useState(false);
   const [apiKeyInput, setApiKeyInput] = useState("");
-  const [modelId, setModelId] = useState("gemini-live-1");
+  const [modelId, setModelId] = useState("gemini-4-live");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [agentLine, setAgentLine] = useState<string | null>(null);
@@ -391,8 +391,9 @@ export default function App() {
                   value={modelId}
                   onChange={(e) => setModelId(e.target.value)}
                 >
-                  <option value="gemini-live-1">gemini-live-1 (GA / Stable)</option>
-                  <option value="gemini-live-duplex-1">gemini-live-duplex-1 (Full-duplex)</option>
+                  <option value="gemini-4-live">gemini-4-live (Verified Live API)</option>
+                  <option value="gemini-3.8-live">gemini-3.8-live (Verified Live API)</option>
+                  <option value="gemini-3.1-flash-live-preview">gemini-3.1-flash-live-preview (Fast)</option>
                 </select>
                 <input
                   className="input-field"
