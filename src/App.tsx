@@ -437,7 +437,7 @@ export default function App() {
       )}
 
       <form
-        className={`morph-pill ${isOpen ? "open" : ""} ${state.status}`}
+        className={`morph-pill ${isOpen ? "open" : ""} ${state.status} ${state.activity}`}
         onMouseEnter={() => expandToPill(false)}
         onMouseLeave={scheduleCollapse}
         onClick={() => {

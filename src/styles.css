@@ -80,7 +80,36 @@ body,
 }
 
 .morph-pill.active {
-  border-color: rgba(16, 185, 129, 0.55);
+  border-color: rgba(37, 99, 235, 0.55);
+}
+
+.morph-pill.active.working,
+.morph-pill.active.speaking {
+  border-color: rgba(37, 99, 235, 0.9);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    0 0 0 3px rgba(37, 99, 235, 0.16);
+  animation: pill-pulse 1.5s ease-in-out infinite;
+}
+
+.morph-pill.active.listening {
+  border-color: rgba(16, 185, 129, 0.8);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    0 0 0 3px rgba(16, 185, 129, 0.16);
+}
+
+@keyframes pill-pulse {
+  0%, 100% {
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.95),
+      0 0 0 2px rgba(37, 99, 235, 0.14);
+  }
+  50% {
+    box-shadow:
+      inset 0 1px 0 rgba(255, 255, 255, 0.95),
+      0 0 0 5px rgba(37, 99, 235, 0.24);
+  }
 }
 
 .morph-pill.paused {
