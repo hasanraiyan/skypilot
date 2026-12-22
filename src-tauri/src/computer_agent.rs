@@ -23,7 +23,7 @@ const MODEL_CHAIN: &[&str] = &[
     "gemini-4-helium",
 ];
 const MODEL_COOLDOWN: Duration = Duration::from_secs(60);
-const DEFAULT_MAX_STEPS: usize = 20;
+const DEFAULT_MAX_STEPS: usize = 40;
 
 fn system_prompt() -> &'static str {
     "You are SkyPilot's precision Windows desktop computer-use agent. \
@@ -195,7 +195,7 @@ pub async fn run_computer_task(
         }
     };
 
-    let max_steps = max_steps_arg.unwrap_or(DEFAULT_MAX_STEPS).clamp(1, 30);
+    let max_steps = max_steps_arg.unwrap_or(DEFAULT_MAX_STEPS).clamp(1, 60);
     let mut history: Vec<String> = Vec::new();
     let mut prev_seq: u64 = 0;
     let mut cooldowns: HashMap<&'static str, Instant> = HashMap::new();

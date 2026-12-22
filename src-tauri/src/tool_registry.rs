@@ -68,7 +68,7 @@ pub fn all_tools() -> Vec<ToolEntry> {
                         "type": "OBJECT",
                         "properties": {
                             "goal": { "type": "STRING", "description": "Clear description of what to do on the computer." },
-                            "maxSteps": { "type": "INTEGER", "description": "Optional max action steps (1-20, default 12)." }
+                            "maxSteps": { "type": "INTEGER", "description": "Optional max action steps (1-60, default 40)." }
                         },
                         "required": ["goal"]
                     }
