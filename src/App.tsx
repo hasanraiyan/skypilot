@@ -51,26 +51,40 @@ export default function App() {
   const [agentLine, setAgentLine] = useState<string | null>(null);
   const [hotkeyLabel, setHotkeyLabel] = useState("Ctrl+Shift+Space");
 
-  const resizeForMode = useCallback(async (mode: "pill" | "panel") => {
+  const PILL_W = 448;
+  const PILL_H = 68;
+  const PANEL_H = 460;
+
+  const resizeForMode = useCallback(async (mode: "pill" | "panel", dockBottom = false) => {
     try {
       const win = getCurrentWindow();
-      const targetW = 448;
-      const targetH = mode === "panel" ? 460 : 68;
-      await win.setSize(new LogicalSize(targetW, targetH));
+      const [pos, mon] = await Promise.all([win.outerPosition(), currentMonitor()]);
+      const scale = mon?.scaleFactor || 1;
+      const targetH = mode === "panel" ? PANEL_H : PILL_H;
 
-      // Keep the window strictly above the Windows taskbar when expanding.
-      if (mode === "panel") {
-        const [pos, mon] = await Promise.all([win.outerPosition(), currentMonitor()]);
-        if (mon) {
-          const scale = mon.scaleFactor || 1;
-          const workBottom = mon.position.y + mon.size.height - Math.round(64 * scale);
-          const physH = Math.round(targetH * scale);
-          if (pos.y + physH > workBottom) {
-            const safeY = Math.max(mon.position.y + 8, workBottom - physH);
-            await win.setPosition(new PhysicalPosition(pos.x, safeY));
-          }
-        }
+      // Dock cleanly at bottom-center above the taskbar on startup.
+      if (dockBottom && mon) {
+        const physW = Math.round(PILL_W * scale);
+        const physH = Math.round(targetH * scale);
+        const x = mon.position.x + Math.round((mon.size.width - physW) / 2);
+        const y = mon.position.y + mon.size.height - Math.round(62 * scale) - physH;
+        await win.setSize(new LogicalSize(PILL_W, targetH));
+        await win.setPosition(new PhysicalPosition(x, y));
+        return;
       }
+
+      // Keep bottom edge pinned so the panel opens UPWARD above the pill
+      // and never overlaps the Windows taskbar.
+      const prevH = mode === "panel" ? PILL_H : PANEL_H;
+      const deltaPhys = Math.round((targetH - prevH) * scale);
+      let newY = pos.y - deltaPhys;
+      if (mon) {
+        const workBottom = mon.position.y + mon.size.height - Math.round(62 * scale);
+        const physH = Math.round(targetH * scale);
+        newY = Math.max(mon.position.y + 8, Math.min(newY, workBottom - physH));
+      }
+      await win.setSize(new LogicalSize(PILL_W, targetH));
+      await win.setPosition(new PhysicalPosition(pos.x, newY));
     } catch {
       // Ignore if window resize unavailable
     }
@@ -131,7 +145,7 @@ export default function App() {
   useEffect(() => {
     invoke<StateSnapshot>("get_state").then(setState).catch(() => {});
     invoke<boolean>("has_gemini_api_key").then(setHasKey).catch(() => {});
-    resizeForMode("pill");
+    resizeForMode("pill", true);
 
     const unlistenPromise = listen<StateSnapshot>("skypilot://state", (ev) => {
       setState(ev.payload);
@@ -318,92 +332,6 @@ export default function App() {
 
   return (
     <div className="root">
-      <form
-        className={`morph-pill ${isOpen ? "open" : ""} ${state.status}`}
-        onMouseEnter={expandToPill}
-        onMouseLeave={scheduleCollapse}
-        onClick={() => {
-          if (!isOpen) expandToPill();
-        }}
-        onSubmit={handleActionClick}
-        onContextMenu={(e) => {
-          e.preventDefault();
-          toggleExpanded();
-        }}
-        data-tauri-drag-region
-      >
-        <div className="orb-logo">
-          <svg width="21" height="21" viewBox="0 0 24 24" fill="currentColor">
-            <path d="M21.4 2.6a1 1 0 0 0-1-.22L3.2 8.75a1 1 0 0 0-.04 1.87l7.17 2.87 2.87 7.17a1 1 0 0 0 1.87-.04l6.37-17.2a1 1 0 0 0-.04-.82Z" />
-          </svg>
-        </div>
-
-        <div className="pill-content" data-tauri-drag-region>
-          <input
-            className="pill-input"
-            type="text"
-            placeholder="Control computer"
-            value={prompt}
-            onChange={(e) => setPrompt(e.target.value)}
-            onFocus={() => {
-              clearCollapseTimer();
-              setIsFocused(true);
-            }}
-            onBlur={() => {
-              setIsFocused(false);
-              scheduleCollapse();
-            }}
-          />
-          <div
-            className={`dots ${state.status}`}
-            title={`Right-click or Ctrl+, for settings · ${hotkeyLabel} to hide`}
-            onClick={(e) => {
-              e.stopPropagation();
-              toggleExpanded();
-            }}
-            style={{ cursor: "pointer" }}
-          >
-            <span />
-            <span />
-            <span />
-            <span />
-          </div>
-          <button
-            type="submit"
-            className="action-btn"
-            title={state.status === "active" ? "Stop (Esc × 2)" : "Send"}
-          >
-            {state.status === "active" ? (
-              <span className="stop-square" />
-            ) : (
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
-                <path d="M5 12h14" />
-                <path d="m13 6 6 6-6 6" />
-              </svg>
-            )}
-          </button>
-        </div>
-      </form>
-
-      {!expanded && agentLine && isOpen && (
-        <div
-          style={{
-            width: "100%",
-            padding: "7px 14px",
-            borderRadius: "14px",
-            background: "rgba(250, 250, 252, 0.94)",
-            border: "1px solid rgba(0,0,0,0.08)",
-            fontSize: "12px",
-            color: "#111827",
-            maxHeight: "96px",
-            overflowY: "auto",
-            lineHeight: 1.4,
-          }}
-        >
-          {agentLine}
-        </div>
-      )}
-
       {expanded && (
         <div className="panel">
           <div className="panel-head">
@@ -605,6 +533,92 @@ export default function App() {
           </div>
         </div>
       )}
+
+      {!expanded && agentLine && isOpen && (
+        <div
+          style={{
+            width: "100%",
+            padding: "7px 14px",
+            borderRadius: "14px",
+            background: "rgba(250, 250, 252, 0.96)",
+            border: "1px solid rgba(0,0,0,0.08)",
+            fontSize: "12px",
+            color: "#111827",
+            maxHeight: "96px",
+            overflowY: "auto",
+            lineHeight: 1.4,
+          }}
+        >
+          {agentLine}
+        </div>
+      )}
+
+      <form
+        className={`morph-pill ${isOpen ? "open" : ""} ${state.status}`}
+        onMouseEnter={expandToPill}
+        onMouseLeave={scheduleCollapse}
+        onClick={() => {
+          if (!isOpen) expandToPill();
+        }}
+        onSubmit={handleActionClick}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          toggleExpanded();
+        }}
+        data-tauri-drag-region
+      >
+        <div className="orb-logo">
+          <svg width="21" height="21" viewBox="0 0 24 24" fill="currentColor">
+            <path d="M21.4 2.6a1 1 0 0 0-1-.22L3.2 8.75a1 1 0 0 0-.04 1.87l7.17 2.87 2.87 7.17a1 1 0 0 0 1.87-.04l6.37-17.2a1 1 0 0 0-.04-.82Z" />
+          </svg>
+        </div>
+
+        <div className="pill-content" data-tauri-drag-region>
+          <input
+            className="pill-input"
+            type="text"
+            placeholder="Control computer"
+            value={prompt}
+            onChange={(e) => setPrompt(e.target.value)}
+            onFocus={() => {
+              clearCollapseTimer();
+              setIsFocused(true);
+            }}
+            onBlur={() => {
+              setIsFocused(false);
+              scheduleCollapse();
+            }}
+          />
+          <div
+            className={`dots ${state.status}`}
+            title={`Right-click or Ctrl+, for settings · ${hotkeyLabel} to hide`}
+            onClick={(e) => {
+              e.stopPropagation();
+              toggleExpanded();
+            }}
+            style={{ cursor: "pointer" }}
+          >
+            <span />
+            <span />
+            <span />
+            <span />
+          </div>
+          <button
+            type="submit"
+            className="action-btn"
+            title={state.status === "active" ? "Stop (Esc × 2)" : "Send"}
+          >
+            {state.status === "active" ? (
+              <span className="stop-square" />
+            ) : (
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M5 12h14" />
+                <path d="m13 6 6 6-6 6" />
+              </svg>
+            )}
+          </button>
+        </div>
+      </form>
     </div>
   );
 }
