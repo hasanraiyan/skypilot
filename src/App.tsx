@@ -48,6 +48,7 @@ export default function App() {
   const [hasKey, setHasKey] = useState(false);
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [modelId, setModelId] = useState("gemini-4-live");
+  const [liveScreen, setLiveScreen] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [hotkeyLabel, setHotkeyLabel] = useState("Ctrl+Shift+Space");
@@ -236,6 +237,7 @@ export default function App() {
       await invoke<boolean>("run_agent_prompt", {
         prompt: text.length > 0 ? text : null,
         modelId,
+        liveScreen,
       });
     } catch (err) {
       setError(String(err));
@@ -387,6 +389,14 @@ export default function App() {
                   value={apiKeyInput}
                   onChange={(e) => setApiKeyInput(e.target.value)}
                 />
+                <label className="meta" style={{ display: "flex", alignItems: "center", gap: 8, cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={liveScreen}
+                    onChange={(e) => setLiveScreen(e.target.checked)}
+                  />
+                  <span>Live screen vision (1 FPS WGC stream)</span>
+                </label>
                 <div className="row">
                   <button className="btn btn-dark" disabled={!apiKeyInput.trim()} onClick={handleSaveKey}>
                     Save Key

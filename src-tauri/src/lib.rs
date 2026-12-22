@@ -212,11 +212,18 @@ fn run_agent_prompt(
     ctx: State<'_, AppCtx>,
     prompt: Option<String>,
     model_id: Option<String>,
+    live_screen: Option<bool>,
 ) -> Result<bool, String> {
     let model = model_id.unwrap_or_else(|| "gemini-4-live".to_string());
+    let stream_video = live_screen.unwrap_or(true);
     let reused = ctx.live.is_connected();
-    ctx.live
-        .send_or_start(Arc::clone(&ctx.shared), Arc::clone(&ctx.tel), prompt, model)?;
+    ctx.live.send_or_start(
+        Arc::clone(&ctx.shared),
+        Arc::clone(&ctx.tel),
+        prompt,
+        model,
+        stream_video,
+    )?;
     Ok(reused)
 }
 

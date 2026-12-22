@@ -52,6 +52,7 @@ impl LiveSessionManager {
         tel: Arc<telemetry::Telemetry>,
         prompt: Option<String>,
         model_id: String,
+        live_screen: bool,
     ) -> Result<(), String> {
         // Fast path: reuse already-open persistent session (zero reconnect delay!)
         if let Ok(guard) = self.tx.lock() {
@@ -83,8 +84,17 @@ impl LiveSessionManager {
 
         tauri::async_runtime::spawn(async move {
             let res =
-                run_persistent_loop(Arc::clone(&manager), Arc::clone(&shared), tel, api_key, model_id, resume, cmd_rx)
-                    .await;
+                run_persistent_loop(
+                    Arc::clone(&manager),
+                    Arc::clone(&shared),
+                    tel,
+                    api_key,
+                    model_id,
+                    live_screen,
+                    resume,
+                    cmd_rx,
+                )
+                .await;
             if let Err(e) = res {
                 shared.log("stop", e);
             }
@@ -359,6 +369,7 @@ async fn run_persistent_loop(
     tel: Arc<telemetry::Telemetry>,
     api_key: String,
     model_id: String,
+    live_screen: bool,
     resume_handle: Option<String>,
     mut cmd_rx: mpsc::UnboundedReceiver<LiveCmd>,
 ) -> Result<(), String> {
@@ -426,10 +437,12 @@ async fn run_persistent_loop(
 
     let mut setup_ready = false;
     let mut logged_first_mic = false;
+    let mut logged_first_video = false;
     let mut pending_prompts: Vec<String> = Vec::new();
     let mut turn_transcript = String::new();
     let mut last_activity = Instant::now();
     let mut idle_tick = tokio::time::interval(Duration::from_secs(5));
+    let mut video_tick = tokio::time::interval(Duration::from_secs(1));
 
     loop {
         if shared.status() == SessionStatus::Stopped {
@@ -441,6 +454,35 @@ async fn run_persistent_loop(
         }
 
         tokio::select! {
+            _ = video_tick.tick() => {
+                if live_screen && setup_ready && shared.status() != SessionStatus::Stopped {
+                    let cap_res = tokio::task::spawn_blocking(|| capture::capture_single_frame(None)).await;
+                    if let Ok(Ok(cap)) = cap_res {
+                        shared.set_last_capture_ms(cap.capture_ms);
+                        if let Some(b64) = cap.image_data_url.strip_prefix("data:image/png;base64,") {
+                            if !b64.is_empty() {
+                                if !logged_first_video {
+                                    logged_first_video = true;
+                                    shared.log(
+                                        "ok",
+                                        format!("Live screen (1 FPS) active ({}×{}, {:.1} ms)", cap.width, cap.height, cap.capture_ms),
+                                    );
+                                }
+                                let frame_msg = json!({
+                                    "realtimeInput": {
+                                        "mediaChunks": [{
+                                            "mimeType": "image/png",
+                                            "data": b64
+                                        }]
+                                    }
+                                });
+                                let _ = write.send(Message::Text(frame_msg.to_string())).await;
+                            }
+                        }
+                    }
+                }
+            }
+
             _ = idle_tick.tick() => {
                 let speaking = player.as_ref().map(|p| p.has_pending()).unwrap_or(false);
                 if !speaking && last_activity.elapsed() > Duration::from_secs(IDLE_TIMEOUT_SECS) {
