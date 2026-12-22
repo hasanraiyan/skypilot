@@ -1,6 +1,6 @@
 use crate::{
-    audio, capture, credentials, input, loop_guard, policy, session_recorder, state, telemetry,
-    tool_registry, uia, vision_policy, windows_api,
+    audio, capture, credentials, input, loop_guard, overlay, policy, session_recorder, state,
+    telemetry, tool_registry, uia, vision_policy, windows_api,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -25,6 +25,41 @@ fn normalize_transcript(s: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .to_lowercase()
+}
+
+fn transcript_is_repeat(prev: &str, now: &str) -> bool {
+    if now.len() < 12 {
+        return false;
+    }
+    if prev.starts_with(now) || now.starts_with(prev) {
+        return true;
+    }
+    let a: std::collections::HashSet<&str> = prev.split_whitespace().collect();
+    let b: std::collections::HashSet<&str> = now.split_whitespace().collect();
+    if a.len() < 4 || b.len() < 4 {
+        return false;
+    }
+    let inter = a.intersection(&b).count() as f32;
+    let union = a.union(&b).count() as f32;
+    union > 0.0 && (inter / union) >= 0.55
+}
+
+fn extract_action_marker(name: &str, args: &Value) -> Option<overlay::ActionMarker> {
+    match name {
+        "click_at" => {
+            let x = args.get("x").and_then(|v| v.as_i64())? as i32;
+            let y = args.get("y").and_then(|v| v.as_i64())? as i32;
+            Some(overlay::ActionMarker::Click { x, y })
+        }
+        "drag_mouse" => {
+            let x1 = args.get("x1").and_then(|v| v.as_i64())? as i32;
+            let y1 = args.get("y1").and_then(|v| v.as_i64())? as i32;
+            let x2 = args.get("x2").and_then(|v| v.as_i64())? as i32;
+            let y2 = args.get("y2").and_then(|v| v.as_i64())? as i32;
+            Some(overlay::ActionMarker::Drag { x1, y1, x2, y2 })
+        }
+        _ => None,
+    }
 }
 
 #[derive(Debug)]
@@ -743,6 +778,8 @@ async fn run_persistent_loop(
 
     let mut vision = AdaptiveVisionController::new();
     let mut tool_state = SessionToolState::new();
+    let mut last_sent_frame_seq: u64 = 0;
+    let mut last_sent_thumb: Option<[u8; vision_policy::THUMB_LEN]> = None;
     let mut setup_ready = false;
     let mut logged_first_mic = false;
     let mut logged_first_frame = false;
@@ -792,44 +829,48 @@ async fn run_persistent_loop(
                     if wants && !speaking {
                         stream.request_immediate();
                         if let Some(frame) = stream.latest() {
-                            if let Some(reason) = vision.should_send(now, speaking, &frame.thumb) {
-                                shared.set_last_capture_ms(frame.encode_ms);
-                                if !logged_first_frame {
-                                    logged_first_frame = true;
-                                    shared.log(
-                                        "ok",
-                                        format!(
-                                            "Adaptive JPEG vision ready ({}×{}, {:.1} KB, {:.1} ms enc, {:?})",
-                                            frame.width,
-                                            frame.height,
-                                            frame.jpeg_bytes as f64 / 1024.0,
-                                            frame.encode_ms,
-                                            reason
-                                        ),
-                                    );
-                                }
-                                let frame_msg = json!({
-                                    "realtimeInput": {
-                                        "mediaChunks": [{
-                                            "mimeType": "image/jpeg",
-                                            "data": frame.jpeg_b64
-                                        }]
+                            if frame.seq > last_sent_frame_seq {
+                                if let Some(reason) = vision.should_send(now, speaking, &frame.thumb) {
+                                    last_sent_frame_seq = frame.seq;
+                                    last_sent_thumb = Some(frame.thumb);
+                                    shared.set_last_capture_ms(frame.encode_ms);
+                                    if !logged_first_frame {
+                                        logged_first_frame = true;
+                                        shared.log(
+                                            "ok",
+                                            format!(
+                                                "Adaptive JPEG vision ready ({}×{}, {:.1} KB, {:.1} ms enc, {:?})",
+                                                frame.width,
+                                                frame.height,
+                                                frame.jpeg_bytes as f64 / 1024.0,
+                                                frame.encode_ms,
+                                                reason
+                                            ),
+                                        );
                                     }
-                                });
-                                recorder.record_frame(
-                                    &format!("adaptive_{reason:?}"),
-                                    "image/jpeg",
-                                    &frame.jpeg_b64,
-                                    json!({
-                                        "source": "adaptive_vision",
-                                        "reason": format!("{reason:?}"),
-                                        "width": frame.width,
-                                        "height": frame.height,
-                                        "encodeMs": frame.encode_ms,
-                                        "frameSeq": frame.seq,
-                                    }),
-                                );
-                                let _ = write.send(Message::Text(frame_msg.to_string())).await;
+                                    let frame_msg = json!({
+                                        "realtimeInput": {
+                                            "mediaChunks": [{
+                                                "mimeType": "image/jpeg",
+                                                "data": frame.jpeg_b64
+                                            }]
+                                        }
+                                    });
+                                    recorder.record_frame(
+                                        &format!("adaptive_{reason:?}"),
+                                        "image/jpeg",
+                                        &frame.jpeg_b64,
+                                        json!({
+                                            "source": "adaptive_vision",
+                                            "reason": format!("{reason:?}"),
+                                            "width": frame.width,
+                                            "height": frame.height,
+                                            "encodeMs": frame.encode_ms,
+                                            "frameSeq": frame.seq,
+                                        }),
+                                    );
+                                    let _ = write.send(Message::Text(frame_msg.to_string())).await;
+                                }
                             }
                         }
                     }
@@ -1057,15 +1098,13 @@ async fn run_persistent_loop(
                     shared.set_activity(AgentActivity::Working);
                     if let Some(calls) = tool_call.get("functionCalls").and_then(|v| v.as_array()) {
                         let mut responses = Vec::new();
-                        let mut frames = Vec::new();
-                        let mut sync_settle_ms: Option<u64> = None;
                         for call in calls {
                             let id = call.get("id").and_then(|v| v.as_str()).unwrap_or("").to_string();
                             let name = call.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
                             let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
-                            if let Some(ms) = post_action_settle_ms(&name, &args) {
-                                sync_settle_ms = Some(sync_settle_ms.map_or(ms, |cur| cur.max(ms)));
-                            }
+                            let settle_ms = post_action_settle_ms(&name, &args);
+                            let marker = extract_action_marker(&name, &args);
+                            let pre_seq = live_stream.as_ref().map(|s| s.current_seq()).unwrap_or(0);
                             if name == "capture_screen" && live_screen {
                                 vision.on_task_trigger(Instant::now());
                             }
@@ -1086,9 +1125,96 @@ async fn run_persistent_loop(
                             recorder.record_event("tool.call", json!({ "id": id, "name": name, "args": args }));
                             let span_start = telemetry::now_ms();
                             let span_timer = Instant::now();
-                            let (result, img) = execute_tool(&shared, live_stream.as_ref(), &mut tool_state, &name, &args);
+                            let (mut result, img) = execute_tool(&shared, live_stream.as_ref(), &mut tool_state, &name, &args);
                             let dur_ms = span_timer.elapsed().as_secs_f64() * 1000.0;
                             let ok = result.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+
+                            // Attach fresh screenshot DIRECTLY inside this exact functionResponse.parts!
+                            // Atomic image+text eliminates the race condition where Gemini acted before seeing the frame.
+                            let mut attached_parts: Vec<Value> = Vec::new();
+                            if let Some((mime, b64)) = img {
+                                if !b64.is_empty() {
+                                    if let Some(ref stream) = live_stream {
+                                        let cur_seq = stream.current_seq();
+                                        if cur_seq > last_sent_frame_seq {
+                                            last_sent_frame_seq = cur_seq;
+                                        }
+                                        if let Some(f) = stream.latest() {
+                                            last_sent_thumb = Some(f.thumb);
+                                        }
+                                    }
+                                    recorder.record_frame(
+                                        &format!("tool_{name}"),
+                                        mime,
+                                        &b64,
+                                        json!({ "source": "tool_response_part", "tool": name }),
+                                    );
+                                    attached_parts.push(json!({
+                                        "inlineData": { "mimeType": mime, "data": b64 }
+                                    }));
+                                }
+                            } else if live_screen {
+                                if let Some(wait_ms) = settle_ms {
+                                    if let Some(ref stream) = live_stream {
+                                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                                        if let Some(frame) = stream.wait_for_newer(pre_seq, Duration::from_millis(750)) {
+                                            let diff = last_sent_thumb
+                                                .as_ref()
+                                                .map(|prev| vision_policy::thumbnail_diff(prev, &frame.thumb))
+                                                .unwrap_or(255.0);
+                                            let screen_changed = diff >= 2.0;
+                                            if let Some(obj) = result.as_object_mut() {
+                                                obj.insert("screenChanged".to_string(), json!(screen_changed));
+                                                obj.insert("diffScore".to_string(), json!((diff * 10.0).round() / 10.0));
+                                            }
+                                            let should_attach = frame.seq > last_sent_frame_seq || marker.is_some();
+                                            if should_attach {
+                                                last_sent_frame_seq = frame.seq.max(last_sent_frame_seq);
+                                                last_sent_thumb = Some(frame.thumb);
+                                                shared.set_last_capture_ms(frame.encode_ms);
+                                                let final_b64 = if let Some(m) = marker {
+                                                    overlay::annotate_jpeg_b64(&frame.jpeg_b64, frame.width, frame.height, m)
+                                                } else {
+                                                    frame.jpeg_b64
+                                                };
+                                                let frame_tag = if marker.is_some() {
+                                                    format!("post_{name}_marked")
+                                                } else {
+                                                    format!("post_{name}")
+                                                };
+                                                recorder.record_frame(
+                                                    &frame_tag,
+                                                    "image/jpeg",
+                                                    &final_b64,
+                                                    json!({
+                                                        "source": "post_tool_part",
+                                                        "tool": name,
+                                                        "settleMs": wait_ms,
+                                                        "prevSeq": pre_seq,
+                                                        "frameSeq": frame.seq,
+                                                        "width": frame.width,
+                                                        "height": frame.height,
+                                                        "encodeMs": frame.encode_ms,
+                                                        "screenChanged": screen_changed,
+                                                        "diffScore": (diff * 10.0).round() / 10.0,
+                                                        "marked": marker.is_some(),
+                                                    }),
+                                                );
+                                                attached_parts.push(json!({
+                                                    "inlineData": { "mimeType": "image/jpeg", "data": final_b64 }
+                                                }));
+                                            }
+                                        } else {
+                                            recorder.record_event(
+                                                "vision.missed",
+                                                json!({ "source": "post_tool_part", "tool": name, "settleMs": wait_ms, "prevSeq": pre_seq }),
+                                            );
+                                        }
+                                        vision.on_tool_finished(Instant::now());
+                                    }
+                                }
+                            }
+
                             recorder.record_event(
                                 "tool.result",
                                 json!({
@@ -1118,56 +1244,16 @@ async fn run_persistent_loop(
                                 status: if ok { "ok".to_string() } else { "error".to_string() },
                                 detail,
                             });
-                            if let Some((mime, b64)) = img {
-                                if !b64.is_empty() {
-                                    frames.push((format!("tool_{name}"), mime, b64, json!({ "source": "tool_return", "tool": name })));
-                                }
-                            }
-                            responses.push(json!({ "id": id, "name": name, "response": result }));
-                        }
 
-                        // Synchronous post-tool screenshot: strictly wait for a FRESH frame (seq > prev_seq)
-                        // captured AFTER the tool finished so Gemini never sees a stale pre-action screenshot!
-                        if live_screen && frames.is_empty() {
-                            if let Some(settle_ms) = sync_settle_ms {
-                                if let Some(ref stream) = live_stream {
-                                    let prev_seq = stream.current_seq();
-                                    tokio::time::sleep(Duration::from_millis(settle_ms)).await;
-                                    let stream_wait = stream.wait_for_newer(prev_seq, Duration::from_millis(750));
-                                    if let Some(frame) = stream_wait {
-                                        shared.set_last_capture_ms(frame.encode_ms);
-                                        let meta = json!({
-                                            "source": "post_tool_sync",
-                                            "settleMs": settle_ms,
-                                            "prevSeq": prev_seq,
-                                            "frameSeq": frame.seq,
-                                            "width": frame.width,
-                                            "height": frame.height,
-                                            "encodeMs": frame.encode_ms,
-                                        });
-                                        frames.push(("post_tool".to_string(), "image/jpeg", frame.jpeg_b64, meta));
-                                    } else {
-                                        recorder.record_event(
-                                            "vision.missed",
-                                            json!({ "source": "post_tool_sync", "settleMs": settle_ms, "prevSeq": prev_seq }),
-                                        );
-                                    }
-                                    vision.on_tool_finished(Instant::now());
-                                }
+                            let mut fn_resp = json!({ "id": id, "name": name, "response": result });
+                            if !attached_parts.is_empty() {
+                                fn_resp["parts"] = json!(attached_parts);
                             }
+                            responses.push(fn_resp);
                         }
 
                         let reply = json!({ "toolResponse": { "functionResponses": responses } });
                         let _ = write.send(Message::Text(reply.to_string())).await;
-                        for (tag, mime, b64, meta) in frames {
-                            recorder.record_frame(&tag, mime, &b64, meta);
-                            let frame_msg = json!({
-                                "realtimeInput": {
-                                    "mediaChunks": [{ "mimeType": mime, "data": b64 }]
-                                }
-                            });
-                            let _ = write.send(Message::Text(frame_msg.to_string())).await;
-                        }
                     }
                     shared.set_activity(AgentActivity::Listening);
                 }
@@ -1185,8 +1271,7 @@ async fn run_persistent_loop(
                             if let Some((ref prev_norm, prev_at)) = last_spoken {
                                 if !norm_now.is_empty()
                                     && prev_at.elapsed() <= REPEAT_SUPPRESS_WINDOW
-                                    && norm_now.len() >= 12
-                                    && prev_norm.starts_with(&norm_now)
+                                    && transcript_is_repeat(prev_norm, &norm_now)
                                 {
                                     suppressing_repeat = true;
                                     if let Some(ref p) = player {

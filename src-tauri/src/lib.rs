@@ -4,6 +4,7 @@ mod capture;
 mod credentials;
 mod input;
 mod loop_guard;
+mod overlay;
 mod policy;
 mod safety;
 mod session_recorder;
