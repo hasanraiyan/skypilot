@@ -19,6 +19,12 @@ const ALLOWED_APPS: &[&str] = &[
     "explorer",
     "code.exe",
     "code",
+    "chrome.exe",
+    "chrome",
+    "msedge.exe",
+    "msedge",
+    "spotify.exe",
+    "spotify",
 ];
 
 /// Strict read-only command allowlist for autonomous `run_safe_command` (no shell chaining).
