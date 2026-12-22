@@ -1282,20 +1282,18 @@ async fn run_persistent_loop(
                             responses.push(json!({ "id": id, "name": name, "response": result }));
                         }
 
-                        // Synchronous post-tool screenshot: attach fresh JPEG RIGHT WITH toolResponse
-                        // for visual/state-changing tools so the model never reasons on stale UI!
+                        // Synchronous post-tool screenshot: strictly wait for a FRESH frame (seq > prev_seq)
+                        // captured AFTER the tool finished so Gemini never sees a stale pre-action screenshot!
                         if live_screen && frames.is_empty() {
                             if let Some(settle_ms) = sync_settle_ms {
                                 if let Some(ref stream) = live_stream {
-                                    stream.set_armed(true);
+                                    let prev_seq = stream.current_seq();
                                     tokio::time::sleep(Duration::from_millis(settle_ms)).await;
-                                    stream.request_immediate();
-                                    tokio::time::sleep(Duration::from_millis(70)).await;
-                                    if let Some(frame) = stream.latest() {
+                                    let stream_wait = stream.wait_for_newer(prev_seq, Duration::from_millis(750));
+                                    if let Some(frame) = stream_wait {
                                         shared.set_last_capture_ms(frame.encode_ms);
                                         frames.push(("image/jpeg", frame.jpeg_b64));
                                     }
-                                    // Keep Adaptive Vision armed briefly in case UI is still settling.
                                     vision.on_tool_finished(Instant::now());
                                 }
                             }

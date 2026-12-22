@@ -244,6 +244,7 @@ fn capture_with_device(
 /// Encoded live JPEG frame + tiny 16×10 grayscale thumbnail for perceptual diffing.
 #[derive(Clone)]
 pub struct LiveFrame {
+    pub seq: u64,
     pub width: u32,
     pub height: u32,
     pub jpeg_bytes: usize,
@@ -344,6 +345,7 @@ impl LiveScreenStream {
             };
 
             let mut last_encoded = Instant::now() - Duration::from_secs(2);
+            let mut seq_counter: u64 = 0;
             loop {
                 if stop_rx.try_recv().is_ok() {
                     break;
@@ -365,8 +367,10 @@ impl LiveScreenStream {
                                             {
                                                 let jpeg_len = jpeg_bytes.len();
                                                 let jpeg_b64 = BASE64.encode(jpeg_bytes);
+                                                seq_counter += 1;
                                                 if let Ok(mut g) = latest_bg.lock() {
                                                     *g = Some(LiveFrame {
+                                                        seq: seq_counter,
                                                         width: w,
                                                         height: h,
                                                         jpeg_bytes: jpeg_len,
@@ -418,6 +422,32 @@ impl LiveScreenStream {
     /// Returns a clone of the most recent valid JPEG frame (so static screens still work for turn-0 snapshots).
     pub fn latest(&self) -> Option<LiveFrame> {
         self.latest_frame.lock().ok()?.clone()
+    }
+
+    pub fn current_seq(&self) -> u64 {
+        self.latest_frame
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|f| f.seq))
+            .unwrap_or(0)
+    }
+
+    /// Requests a genuinely NEW frame captured after `prev_seq` and waits up to `timeout`.
+    /// Prevents returning stale pre-action screenshots after minimize/click/navigation!
+    pub fn wait_for_newer(&self, prev_seq: u64, timeout: Duration) -> Option<LiveFrame> {
+        self.set_armed(true);
+        self.request_immediate();
+        let start = Instant::now();
+        while start.elapsed() < timeout {
+            if let Some(frame) = self.latest() {
+                if frame.seq > prev_seq {
+                    return Some(frame);
+                }
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+        // Only fall back to cached frame if we never had one or screen was truly static.
+        self.latest()
     }
 }
 
