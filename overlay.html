@@ -214,8 +214,16 @@
         if (!text) return;
         const pill = document.createElement("div");
         pill.className = "ann-pill";
-        pill.style.left = `${(nx / 10).toFixed(2)}vw`;
-        pill.style.top = `${Math.max(4, ny / 10).toFixed(2)}vh`;
+        const leftPct = Math.min(92, Math.max(8, nx / 10));
+        const topPct = ny / 10;
+        pill.style.left = `${leftPct.toFixed(2)}vw`;
+        if (topPct < 6) {
+          pill.style.top = `${Math.max(1.5, topPct).toFixed(2)}vh`;
+          pill.style.transform = "translate(-50%, 0)";
+        } else {
+          pill.style.top = `${topPct.toFixed(2)}vh`;
+          pill.style.transform = "translate(-50%, -100%)";
+        }
         pill.style.borderColor = color;
         pill.style.setProperty("--ann-dur", `${durMs}ms`);
         pill.textContent = String(text).slice(0, 64);
