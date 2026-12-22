@@ -53,14 +53,15 @@ export default function App() {
 
   const PILL_W = 448;
   const PILL_H = 68;
+  const TOAST_H = 112;
   const PANEL_H = 460;
 
-  const resizeForMode = useCallback(async (mode: "pill" | "panel", dockBottom = false) => {
+  const resizeForMode = useCallback(async (mode: "pill" | "toast" | "panel", dockBottom = false) => {
     try {
       const win = getCurrentWindow();
       const [pos, mon] = await Promise.all([win.outerPosition(), currentMonitor()]);
       const scale = mon?.scaleFactor || 1;
-      const targetH = mode === "panel" ? PANEL_H : PILL_H;
+      const targetH = mode === "panel" ? PANEL_H : mode === "toast" ? TOAST_H : PILL_H;
 
       // Dock cleanly at bottom-center above the taskbar on startup.
       if (dockBottom && mon) {
@@ -73,10 +74,11 @@ export default function App() {
         return;
       }
 
-      // Keep bottom edge pinned so the panel opens UPWARD above the pill
-      // and never overlaps the Windows taskbar.
-      const prevH = mode === "panel" ? PILL_H : PANEL_H;
-      const deltaPhys = Math.round((targetH - prevH) * scale);
+      // Keep bottom edge pinned so toast/panel grow UPWARD above the pill
+      // and never overlap the Windows taskbar.
+      const prevSize = await win.outerSize();
+      const prevLogicalH = Math.round(prevSize.height / scale);
+      const deltaPhys = Math.round((targetH - prevLogicalH) * scale);
       let newY = pos.y - deltaPhys;
       if (mon) {
         const workBottom = mon.position.y + mon.size.height - Math.round(62 * scale);
@@ -330,6 +332,15 @@ export default function App() {
 
   const isOpen = !collapsed || expanded;
 
+  useEffect(() => {
+    if (expanded) return;
+    if (agentLine && isOpen) {
+      resizeForMode("toast");
+    } else {
+      resizeForMode("pill");
+    }
+  }, [agentLine, expanded, isOpen, resizeForMode]);
+
   return (
     <div className="root">
       {expanded && (
@@ -535,20 +546,7 @@ export default function App() {
       )}
 
       {!expanded && agentLine && isOpen && (
-        <div
-          style={{
-            width: "100%",
-            padding: "7px 14px",
-            borderRadius: "14px",
-            background: "rgba(250, 250, 252, 0.96)",
-            border: "1px solid rgba(0,0,0,0.08)",
-            fontSize: "12px",
-            color: "#111827",
-            maxHeight: "96px",
-            overflowY: "auto",
-            lineHeight: 1.4,
-          }}
-        >
+        <div className="agent-toast" title={agentLine}>
           {agentLine}
         </div>
       )}
