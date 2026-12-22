@@ -226,7 +226,7 @@ export default function App() {
     const text = prompt.trim();
 
     // If user typed a follow-up while Active, SEND it into the live session instead of stopping!
-    if state.status === "active" && text.length === 0 {
+    if (state.status === "active" && text.length === 0) {
       const next = await invoke<StateSnapshot>("stop_session");
       setState(next);
       return;
