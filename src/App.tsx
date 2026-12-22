@@ -223,13 +223,15 @@ export default function App() {
 
   const handleActionClick = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (state.status === "active") {
+    const text = prompt.trim();
+
+    // If user typed a follow-up while Active, SEND it into the live session instead of stopping!
+    if state.status === "active" && text.length === 0 {
       const next = await invoke<StateSnapshot>("stop_session");
       setState(next);
       return;
     }
 
-    const text = prompt.trim();
     setError(null);
 
     if (!hasKey) {
@@ -665,9 +667,13 @@ export default function App() {
           <button
             type="submit"
             className="action-btn"
-            title={state.status === "active" ? "Stop (Esc × 2)" : "Send"}
+            title={
+              state.status === "active" && prompt.trim().length === 0
+                ? "Stop (Esc × 2)"
+                : "Send"
+            }
           >
-            {state.status === "active" ? (
+            {state.status === "active" && prompt.trim().length === 0 ? (
               <span className="stop-square" />
             ) : (
               <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
