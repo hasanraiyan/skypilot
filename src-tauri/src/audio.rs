@@ -190,9 +190,21 @@ pub fn rms_level(samples: &[f32]) -> f32 {
     (sum_sq / samples.len() as f32).sqrt()
 }
 
+/// Normalizes quiet Bluetooth headset mics (e.g. peak ~0.011) up toward clear speech level
+/// with a capped gain and soft `tanh` limiter so loud voices never clip.
+fn normalize_voice_gain(samples: &[f32]) -> Vec<f32> {
+    let peak = samples.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+    if peak < 0.001 || peak >= 0.25 {
+        return samples.to_vec();
+    }
+    let gain = (0.35 / peak).clamp(1.0, 22.0);
+    samples.iter().map(|&s| (s * gain).tanh()).collect()
+}
+
 /// Silence-gated, 100 ms-batched mic pipeline:
 /// - Never transmits pure silence/HFP hiss (0 audio tokens when quiet).
 /// - Buffers 200 ms pre-roll so the opening syllable isn't cut off.
+/// - Normalizes quiet Bluetooth HFP mics cleanly before sending to Gemini Live.
 /// - Emits `SpeechStarted` / `SpeechEnded` so `agent.rs` sends `audioStreamEnd: true`.
 struct GatedMicPipeline {
     batch: Vec<f32>,
@@ -203,10 +215,11 @@ struct GatedMicPipeline {
 }
 
 impl GatedMicPipeline {
-    /// Tuned for quiet Windows Bluetooth HFP mics (e.g. Rockerz 412 often peaks 0.008–0.03 RMS).
-    const THRESHOLD: f32 = 0.006;
+    /// Tuned for quiet Windows Bluetooth HFP mics (Rockerz 412 measured at ~0.011 peak).
+    const THRESHOLD_RMS: f32 = 0.0022;
+    const THRESHOLD_PEAK: f32 = 0.0065;
     const MIN_SPEECH: Duration = Duration::from_millis(80);
-    const END_SILENCE: Duration = Duration::from_millis(550);
+    const END_SILENCE: Duration = Duration::from_millis(600);
 
     fn new() -> Self {
         Self {
@@ -239,9 +252,16 @@ impl GatedMicPipeline {
         while self.batch.len() >= BATCH_SAMPLES {
             let chunk: Vec<f32> = self.batch.drain(..BATCH_SAMPLES).collect();
             let rms = rms_level(&chunk);
-            let b64 = encode_pcm16_b64(&chunk);
+            let peak = chunk.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+            let is_voice = rms >= Self::THRESHOLD_RMS || peak >= Self::THRESHOLD_PEAK;
+            let boosted = if is_voice {
+                normalize_voice_gain(&chunk)
+            } else {
+                chunk
+            };
+            let b64 = encode_pcm16_b64(&boosted);
 
-            if rms >= Self::THRESHOLD {
+            if is_voice {
                 self.last_voiced_at = Some(now);
                 let started = *self.voiced_since.get_or_insert(now);
                 if !self.speaking && now.duration_since(started) >= Self::MIN_SPEECH {
@@ -586,8 +606,8 @@ mod tests {
     fn silence_never_transmits_and_speech_triggers_preroll_and_end() {
         let mut pipe = GatedMicPipeline::new();
         let t0 = Instant::now();
-        let silent = vec![0.001f32; BATCH_SAMPLES];
-        let loud = vec![0.025f32; BATCH_SAMPLES];
+        let silent = vec![0.0005f32; BATCH_SAMPLES];
+        let loud = vec![0.011f32; BATCH_SAMPLES]; // matches Rockerz 412 real peak!
 
         // 300 ms of silence -> 0 packets sent
         let (out1, ev1) = pipe.push_resampled(&silent, t0);
@@ -597,7 +617,7 @@ mod tests {
         assert!(out2.is_empty());
         assert_eq!(ev2, None);
 
-        // First loud chunk arms voiced_since, second loud chunk (>100 ms) opens gate + flushes pre-roll
+        // First voiced chunk arms voiced_since, second (>80 ms) opens gate + flushes pre-roll
         let (out3, ev3) = pipe.push_resampled(&loud, t0 + Duration::from_millis(200));
         assert!(out3.is_empty());
         assert_eq!(ev3, None);
@@ -606,13 +626,20 @@ mod tests {
         assert!(out4.len() >= 2, "expected pre-roll + current chunk");
 
         // Silence past END_SILENCE emits SpeechEnded
-        let (_, ev5) = pipe.push_resampled(&silent, t0 + Duration::from_millis(950));
+        let (_, ev5) = pipe.push_resampled(&silent, t0 + Duration::from_millis(1000));
         assert_eq!(ev5, Some(VadEvent::SpeechEnded));
 
         // Back to silence -> 0 packets sent again
         let (out6, ev6) = pipe.push_resampled(&silent, t0 + Duration::from_millis(1200));
         assert!(out6.is_empty());
         assert_eq!(ev6, None);
+    }
+
+    #[test]
+    fn quiet_voice_boost_normalizes_without_clipping() {
+        let quiet = vec![0.011f32; 160];
+        let boosted = normalize_voice_gain(&quiet);
+        assert!(boosted[0] > 0.2 && boosted[0] <= 1.0);
     }
 
     #[test]
