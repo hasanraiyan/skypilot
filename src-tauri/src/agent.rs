@@ -1,6 +1,6 @@
 use crate::{
-    audio, capture, credentials, input, loop_guard, overlay, policy, privacy, session_recorder,
-    state, telemetry, tool_registry, uia, vision_policy, windows_api,
+    audio, capture, computer_agent, credentials, input, loop_guard, overlay, policy, privacy,
+    session_recorder, state, telemetry, tool_registry, uia, vision_policy, windows_api,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -929,19 +929,18 @@ async fn run_persistent_loop(
                                     } else {
                                         frame.jpeg_b64.clone()
                                     };
-                                    let gridded_b64 = overlay::draw_coord_grid_jpeg_b64(&safe_b64);
                                     let frame_msg = json!({
                                         "realtimeInput": {
                                             "mediaChunks": [{
                                                 "mimeType": "image/jpeg",
-                                                "data": gridded_b64
+                                                "data": safe_b64
                                             }]
                                         }
                                     });
                                     recorder.record_frame(
                                         &format!("adaptive_{reason:?}"),
                                         "image/jpeg",
-                                        &gridded_b64,
+                                        &safe_b64,
                                         json!({
                                             "source": "adaptive_vision",
                                             "reason": format!("{reason:?}"),
@@ -1208,7 +1207,24 @@ async fn run_persistent_loop(
                             recorder.record_event("tool.call", json!({ "id": id, "name": name, "args": args }));
                             let span_start = telemetry::now_ms();
                             let span_timer = Instant::now();
-                            let (mut result, img) = execute_tool(&shared, live_stream.as_ref(), &mut tool_state, &name, &args);
+                            let (mut result, img) = if name == "run_computer_task" {
+                                let goal = args.get("goal").and_then(|v| v.as_str()).unwrap_or("");
+                                let max_steps = args
+                                    .get("maxSteps")
+                                    .and_then(|v| v.as_u64())
+                                    .map(|n| n as usize);
+                                let cu_res = computer_agent::run_computer_task(
+                                    &shared,
+                                    live_stream.as_ref(),
+                                    &recorder,
+                                    goal,
+                                    max_steps,
+                                )
+                                .await;
+                                (cu_res, None)
+                            } else {
+                                execute_tool(&shared, live_stream.as_ref(), &mut tool_state, &name, &args)
+                            };
                             let dur_ms = span_timer.elapsed().as_secs_f64() * 1000.0;
                             let ok = result.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
 
@@ -1255,11 +1271,10 @@ async fn run_persistent_loop(
                                                 last_sent_frame_seq = frame.seq.max(last_sent_frame_seq);
                                                 last_sent_thumb = Some(frame.thumb);
                                                 shared.set_last_capture_ms(frame.encode_ms);
-                                                let gridded = overlay::draw_coord_grid_jpeg_b64(&frame.jpeg_b64);
                                                 let marked_b64 = if let Some(m) = marker {
-                                                    overlay::annotate_jpeg_b64(&gridded, frame.width, frame.height, m)
+                                                    overlay::annotate_jpeg_b64(&frame.jpeg_b64, frame.width, frame.height, m)
                                                 } else {
-                                                    gridded
+                                                    frame.jpeg_b64
                                                 };
                                                 let final_b64 = if let Some(pw) = privacy::focused_password_rect() {
                                                     shared.log("info", "Privacy mask redacted focused password field");

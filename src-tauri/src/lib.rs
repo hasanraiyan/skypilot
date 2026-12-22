@@ -1,6 +1,7 @@
 mod agent;
 mod audio;
 mod capture;
+mod computer_agent;
 mod credentials;
 mod input;
 mod loop_guard;

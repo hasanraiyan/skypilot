@@ -19,6 +19,7 @@ serde_json = "1"
 base64 = "0.22"
 cpal = "0.15"
 futures-util = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"] }
 tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }

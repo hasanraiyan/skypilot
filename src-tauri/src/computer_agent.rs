@@ -1,0 +1,371 @@
+use crate::{
+    capture, credentials, input, overlay, privacy, session_recorder, state::SharedState,
+    windows_api,
+};
+use serde_json::{json, Value};
+use std::time::{Duration, Instant};
+
+const PRIMARY_MODEL: &str = "gemini-4-hydrogen";
+const FALLBACK_MODEL: &str = "gemini-4-helium";
+const DEFAULT_MAX_STEPS: usize = 12;
+
+fn system_prompt() -> &'static str {
+    "You are SkyPilot's precision Windows desktop computer-use agent. \
+     You receive a clean full-screen screenshot (1920x1200 style, normalized 0-1000 coordinates where 0,0 is top-left and 1000,1000 is bottom-right), \
+     a compact list of currently open windows, the user's goal, and your recent step history. \
+     Return EXACTLY ONE JSON object describing the single next action (no markdown, no extra text): \
+     - {\"action\":\"click\",\"x\":int,\"y\":int,\"button\":\"left\"|\"right\",\"clicks\":1|2,\"reason\":str} \
+     - {\"action\":\"drag\",\"x1\":int,\"y1\":int,\"x2\":int,\"y2\":int,\"reason\":str} \
+     - {\"action\":\"scroll\",\"delta\":int,\"x\":int,\"y\":int,\"reason\":str}  (negative delta scrolls down) \
+     - {\"action\":\"type\",\"text\":str,\"reason\":str} \
+     - {\"action\":\"key\",\"key\":str,\"reason\":str}  (enter, escape, tab, space, backspace, up, down, left, right, n, playpause, ...) \
+     - {\"action\":\"hotkey\",\"keys\":[str,...],\"reason\":str}  (e.g. [\"win\",\"down\"], [\"alt\",\"space\"], [\"ctrl\",\"l\"], [\"alt\",\"tab\"]) \
+     - {\"action\":\"wait\",\"ms\":int,\"reason\":str} \
+     - {\"action\":\"done\",\"summary\":str} \
+     - {\"action\":\"fail\",\"summary\":str} \
+     Rules: \
+     1. Look closely at the ACTUAL screenshot pixels — never assume an icon/button doesn't exist. \
+     2. For desktop/file icons, always use clicks:2 in a single click action. \
+     3. Verify the result in the NEXT screenshot before returning done. \
+     4. If a previous click missed (check history), adjust coordinates carefully. \
+     5. Stop and return done as soon as the goal is visibly achieved."
+}
+
+fn compact_windows_text() -> String {
+    windows_api::list_windows()
+        .into_iter()
+        .take(8)
+        .map(|w| {
+            let star = if w.is_active { "*" } else { "" };
+            let title: String = w.title.chars().take(42).collect();
+            format!("{}{star}: {}", w.process_name, title)
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+fn norm_to_px(nx: i64, ny: i64, sw: u32, sh: u32) -> (i32, i32) {
+    let cx = nx.clamp(0, 1000) as f64 / 1000.0;
+    let cy = ny.clamp(0, 1000) as f64 / 1000.0;
+    (
+        (cx * sw.saturating_sub(1) as f64).round() as i32,
+        (cy * sh.saturating_sub(1) as f64).round() as i32,
+    )
+}
+
+fn extract_json_object(raw: &str) -> Option<Value> {
+    let trimmed = raw.trim();
+    if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+        return Some(v);
+    }
+    let start = trimmed.find('{')?;
+    let end = trimmed.rfind('}')?;
+    serde_json::from_str::<Value>(&trimmed[start..=end]).ok()
+}
+
+async fn call_grounder_model(
+    client: &reqwest::Client,
+    api_key: &str,
+    model: &str,
+    goal: &str,
+    windows_info: &str,
+    history: &[String],
+    jpeg_b64: &str,
+) -> Result<Value, String> {
+    let url = format!(
+        "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+    );
+    let hist_text = if history.is_empty() {
+        "none yet".to_string()
+    } else {
+        history.join("\n")
+    };
+    let user_text = format!(
+        "GOAL: {goal}\nOPEN_WINDOWS: {windows_info}\nRECENT_STEPS:\n{hist_text}\nPick the single best next action JSON."
+    );
+    let body = json!({
+        "systemInstruction": { "parts": [{ "text": system_prompt() }] },
+        "contents": [{
+            "role": "user",
+            "parts": [
+                { "text": user_text },
+                { "inline_data": { "mime_type": "image/jpeg", "data": jpeg_b64 } }
+            ]
+        }],
+        "generationConfig": {
+            "thinkingConfig": { "thinkingLevel": "low" },
+            "responseMimeType": "application/json",
+            "temperature": 0.1
+        }
+    });
+
+    let resp = client
+        .post(&url)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("{model} request failed: {e}"))?;
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| format!("{model} read failed: {e}"))?;
+    if !status.is_success() {
+        return Err(format!("{model} HTTP {status}: {}", text.chars().take(240).collect::<String>()));
+    }
+    let parsed: Value =
+        serde_json::from_str(&text).map_err(|e| format!("{model} bad JSON envelope: {e}"))?;
+    let parts = parsed
+        .pointer("/candidates/0/content/parts")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| format!("{model} returned no parts"))?;
+    for part in parts {
+        if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+            if let Some(obj) = extract_json_object(t) {
+                return Ok(obj);
+            }
+        }
+    }
+    Err(format!("{model} returned no valid action JSON"))
+}
+
+/// Runs the dedicated `gemini-4-hydrogen` (fallback: `gemini-4-helium`) computer-use loop.
+/// `gemini-4-live` calls this ONE tool instead of guessing mouse coordinates itself.
+pub async fn run_computer_task(
+    shared: &SharedState,
+    live_stream: Option<&capture::LiveScreenStream>,
+    recorder: &session_recorder::SessionRecorder,
+    goal: &str,
+    max_steps_arg: Option<usize>,
+) -> Value {
+    let Some(api_key) = credentials::read_api_key() else {
+        return json!({ "ok": false, "error": "Gemini API key missing in Credential Manager." });
+    };
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(22))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => return json!({ "ok": false, "error": format!("HTTP client error: {e}") }),
+    };
+
+    let max_steps = max_steps_arg.unwrap_or(DEFAULT_MAX_STEPS).clamp(1, 20);
+    let mut history: Vec<String> = Vec::new();
+    let mut prev_seq: u64 = 0;
+
+    shared.log("ok", format!("ComputerAgent start: {goal}"));
+    recorder.record_event("cu.start", json!({ "goal": goal, "maxSteps": max_steps, "model": PRIMARY_MODEL }));
+
+    for step in 1..=max_steps {
+        if !shared.is_active() {
+            shared.log("stop", "ComputerAgent cancelled (stop/Esc×2)");
+            recorder.record_event("cu.cancelled", json!({ "step": step }));
+            return json!({ "ok": false, "error": "Cancelled by user (Esc×2 / Stop).", "steps": step - 1 });
+        }
+
+        let Some(stream) = live_stream else {
+            return json!({ "ok": false, "error": "Live screen stream unavailable." });
+        };
+
+        let frame = if step == 1 {
+            stream.wait_for_newer(0, Duration::from_millis(900))
+        } else {
+            stream.wait_for_newer(prev_seq, Duration::from_millis(900))
+        };
+        let Some(frame) = frame else {
+            return json!({ "ok": false, "error": "Could not capture screenshot." });
+        };
+        prev_seq = frame.seq;
+
+        let (sw, sh) = input::primary_screen_size();
+        let safe_b64 = if let Some(pw) = privacy::focused_password_rect() {
+            privacy::mask_regions_jpeg_b64(&frame.jpeg_b64, sw, sh, &[pw])
+        } else {
+            frame.jpeg_b64.clone()
+        };
+        let windows_info = compact_windows_text();
+
+        recorder.record_frame(
+            &format!("cu_s{step}_in"),
+            "image/jpeg",
+            &safe_b64,
+            json!({ "source": "computer_agent_in", "step": step, "goal": goal, "frameSeq": frame.seq }),
+        );
+
+        let t0 = Instant::now();
+        let action = match call_grounder_model(
+            &client,
+            &api_key,
+            PRIMARY_MODEL,
+            goal,
+            &windows_info,
+            &history,
+            &safe_b64,
+        )
+        .await
+        {
+            Ok(a) => a,
+            Err(e1) => {
+                shared.log("warn", format!("ComputerAgent primary failed ({e1}) — trying {FALLBACK_MODEL}"));
+                match call_grounder_model(
+                    &client,
+                    &api_key,
+                    FALLBACK_MODEL,
+                    goal,
+                    &windows_info,
+                    &history,
+                    &safe_b64,
+                )
+                .await
+                {
+                    Ok(a) => a,
+                    Err(e2) => {
+                        recorder.record_event("cu.error", json!({ "step": step, "primary": e1, "fallback": e2 }));
+                        return json!({ "ok": false, "error": format!("ComputerAgent error: {e2}"), "steps": step - 1 });
+                    }
+                }
+            }
+        };
+        let latency_ms = t0.elapsed().as_millis();
+        let kind = action.get("action").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+        let reason = action.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+        shared.log("info", format!("CU[{step}] ({latency_ms}ms) → {kind} {action}"));
+        recorder.record_event("cu.action", json!({ "step": step, "latencyMs": latency_ms, "action": action }));
+
+        match kind.as_str() {
+            "done" => {
+                let summary = action.get("summary").and_then(|v| v.as_str()).unwrap_or("Done").to_string();
+                shared.log("ok", format!("ComputerAgent done ({step} steps): {summary}"));
+                recorder.record_event("cu.done", json!({ "steps": step, "summary": summary }));
+                return json!({ "ok": true, "summary": summary, "steps": step });
+            }
+            "fail" => {
+                let summary = action.get("summary").and_then(|v| v.as_str()).unwrap_or("Task failed").to_string();
+                shared.log("warn", format!("ComputerAgent failed ({step} steps): {summary}"));
+                recorder.record_event("cu.fail", json!({ "steps": step, "summary": summary }));
+                return json!({ "ok": false, "error": summary, "steps": step });
+            }
+            "click" => {
+                let nx = action.get("x").and_then(|v| v.as_i64()).unwrap_or(500);
+                let ny = action.get("y").and_then(|v| v.as_i64()).unwrap_or(500);
+                let button = action.get("button").and_then(|v| v.as_str()).unwrap_or("left");
+                let clicks = action.get("clicks").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+                let (px, py) = norm_to_px(nx, ny, sw, sh);
+                let res = input::click_at_ex(shared, px, py, button, clicks);
+                // Save marked frame for debugging.
+                let marked = overlay::annotate_jpeg_b64(&safe_b64, sw, sh, overlay::ActionMarker::Click { x: px, y: py });
+                recorder.record_frame(
+                    &format!("cu_s{step}_click"),
+                    "image/jpeg",
+                    &marked,
+                    json!({ "source": "computer_agent_mark", "step": step, "norm": [nx, ny], "px": [px, py], "clicks": clicks }),
+                );
+                if let Err(e) = res {
+                    return json!({ "ok": false, "error": e, "steps": step });
+                }
+                history.push(format!("step {step}: click({nx},{ny},{button},clicks={clicks}) — {reason}"));
+                tokio::time::sleep(Duration::from_millis(320)).await;
+            }
+            "drag" => {
+                let (x1, y1) = norm_to_px(
+                    action.get("x1").and_then(|v| v.as_i64()).unwrap_or(0),
+                    action.get("y1").and_then(|v| v.as_i64()).unwrap_or(0),
+                    sw, sh,
+                );
+                let (x2, y2) = norm_to_px(
+                    action.get("x2").and_then(|v| v.as_i64()).unwrap_or(0),
+                    action.get("y2").and_then(|v| v.as_i64()).unwrap_or(0),
+                    sw, sh,
+                );
+                if let Err(e) = input::drag_mouse(shared, x1, y1, x2, y2, 260) {
+                    return json!({ "ok": false, "error": e, "steps": step });
+                }
+                history.push(format!("step {step}: drag({x1},{y1}->{x2},{y2}) — {reason}"));
+                tokio::time::sleep(Duration::from_millis(260)).await;
+            }
+            "scroll" => {
+                let delta = action.get("delta").and_then(|v| v.as_i64()).unwrap_or(-3) as i32;
+                let pos = match (action.get("x").and_then(|v| v.as_i64()), action.get("y").and_then(|v| v.as_i64())) {
+                    (Some(nx), Some(ny)) => Some(norm_to_px(nx, ny, sw, sh)),
+                    _ => None,
+                };
+                if let Err(e) = input::scroll_wheel(shared, delta, pos) {
+                    return json!({ "ok": false, "error": e, "steps": step });
+                }
+                history.push(format!("step {step}: scroll({delta}) — {reason}"));
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            "type" => {
+                let text = action.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                if let Err(e) = input::paste_text(shared, text) {
+                    return json!({ "ok": false, "error": e, "steps": step });
+                }
+                history.push(format!("step {step}: type(\"{}\") — {reason}", text.chars().take(40).collect::<String>()));
+                tokio::time::sleep(Duration::from_millis(180)).await;
+            }
+            "key" => {
+                let key = action.get("key").and_then(|v| v.as_str()).unwrap_or("");
+                match input::vk_from_name(key) {
+                    Some(vk) => {
+                        if let Err(e) = input::press_vk(shared, vk) {
+                            return json!({ "ok": false, "error": e, "steps": step });
+                        }
+                        history.push(format!("step {step}: key({key}) — {reason}"));
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                    }
+                    None => history.push(format!("step {step}: unsupported key({key})")),
+                }
+            }
+            "hotkey" => {
+                let keys: Vec<String> = action
+                    .get("keys")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().filter_map(|k| k.as_str().map(String::from)).collect())
+                    .unwrap_or_default();
+                if let Err(e) = input::press_hotkey(shared, &keys) {
+                    return json!({ "ok": false, "error": e, "steps": step });
+                }
+                history.push(format!("step {step}: hotkey({keys:?}) — {reason}"));
+                tokio::time::sleep(Duration::from_millis(320)).await;
+            }
+            "wait" => {
+                let ms = action.get("ms").and_then(|v| v.as_u64()).unwrap_or(600).clamp(150, 3000);
+                tokio::time::sleep(Duration::from_millis(ms)).await;
+                history.push(format!("step {step}: wait({ms}ms) — {reason}"));
+            }
+            other => {
+                history.push(format!("step {step}: unknown action '{other}'"));
+            }
+        }
+    }
+
+    json!({
+        "ok": false,
+        "error": format!("Reached step limit ({max_steps}) without completing goal."),
+        "steps": max_steps,
+        "lastSteps": history,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_json_with_or_without_fences() {
+        let plain = r#"{"action":"click","x":641,"y":894,"clicks":1,"button":"left","reason":"dl"}"#;
+        let v = extract_json_object(plain).unwrap();
+        assert_eq!(v["x"].as_i64(), Some(641));
+        assert_eq!(v["y"].as_i64(), Some(894));
+
+        let fenced = "```json\n{\"action\":\"done\",\"summary\":\"ok\"}\n```";
+        assert_eq!(extract_json_object(fenced).unwrap()["action"].as_str(), Some("done"));
+    }
+
+    #[test]
+    fn maps_normalized_coords_accurately() {
+        assert_eq!(norm_to_px(500, 500, 1920, 1200), (960, 600));
+        assert_eq!(norm_to_px(0, 0, 1920, 1200), (0, 0));
+        assert_eq!(norm_to_px(1000, 1000, 1920, 1200), (1919, 1199));
+    }
+}

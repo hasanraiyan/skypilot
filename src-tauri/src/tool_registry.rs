@@ -34,20 +34,15 @@ pub struct ToolEntry {
     pub declaration: fn() -> Value,
 }
 
-/// Currently registered (enabled) tools sent to Gemini Live.
-/// Start ultra-minimal (7 pure vision + mouse + keyboard tools), then enable
-/// more tools one-by-one based on real test results.
+/// Currently registered (enabled) tools sent to Gemini Live (Voice Brain).
+/// Dual-Brain v0.2: `gemini-4-live` handles voice & intent ONLY and NEVER clicks natively.
+/// It delegates every UI/computer action to `run_computer_task` (powered by `gemini-4-hydrogen`
+/// with automatic `gemini-4-helium` fallback).
 pub const ACTIVE_TOOLS: &[&str] = &[
-    // Vision
+    // Vision (read-only screen questions)
     "capture_screen",
-    // Mouse
-    "click_at",
-    "drag_mouse",
-    "scroll",
-    // Keyboard
-    "type_text",
-    "press_key",
-    "hotkey",
+    // Autonomous Computer-Use Specialist (gemini-4-hydrogen / gemini-4-helium)
+    "run_computer_task",
 ];
 
 /// Returns true only if `name` is currently registered in `ACTIVE_TOOLS`.
@@ -59,6 +54,24 @@ pub fn is_enabled(name: &str) -> bool {
 pub fn all_tools() -> Vec<ToolEntry> {
     vec![
         // ── Vision ────────────────────────────────────────────────────────────
+        ToolEntry {
+            name: "run_computer_task",
+            group: ToolGroup::Vision,
+            declaration: || {
+                json!({
+                    "name": "run_computer_task",
+                    "description": "Delegates ANY computer-control task (clicking, double-clicking, typing, opening apps/sites, minimizing windows, scrolling, drawing, multi-step workflows) to SkyPilot's dedicated native vision agent (gemini-4-hydrogen). Always describe the exact visual goal clearly.",
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "goal": { "type": "STRING", "description": "Clear description of what to do on the computer (e.g. 'Double-click the GitHub Desktop icon on the desktop', 'Click the YouTube Download button below the video', 'Minimize the Antigravity window')." },
+                            "maxSteps": { "type": "INTEGER", "description": "Optional max action steps (1-20, default 12)." }
+                        },
+                        "required": ["goal"]
+                    }
+                })
+            },
+        },
         ToolEntry {
             name: "capture_screen",
             group: ToolGroup::Vision,
@@ -460,7 +473,17 @@ pub fn build_system_prompt() -> String {
     if is_enabled("inspect_uia") && is_enabled("click_id") {
         parts.push("Use inspect_uia + click_id for reliable UI control clicks.".to_string());
     }
-    if !is_enabled("launch_app") && !is_enabled("set_window_state") && !is_enabled("inspect_uia") {
+    if is_enabled("run_computer_task") {
+        parts.push(
+            "You are the fast, natural voice interface for SkyPilot. \
+             You do NOT have direct mouse or keyboard tools — ALWAYS call `run_computer_task(goal)` for ANY action on the computer \
+             (clicking, double-clicking, opening apps/websites, typing, minimizing windows, scrolling, drawing, multi-step tasks). \
+             Never guess whether a button exists from memory; let `run_computer_task` inspect the live screen and act accurately. \
+             Use `capture_screen` only for read-only questions about what is visible on screen. \
+             When `run_computer_task` returns, report its actual result in ONE brief sentence — never claim success if `ok` is false."
+                .to_string(),
+        );
+    } else if !is_enabled("launch_app") && !is_enabled("set_window_state") && !is_enabled("inspect_uia") {
         parts.push(
             "You are in minimal vision mode: ALL pointer coordinates use a normalized 0-1000 grid (0,0 top-left, 1000,1000 bottom-right). \
              For double-clicking icons/files, ALWAYS call click_at with clicks=2 (never two separate click_at calls). \
@@ -481,7 +504,7 @@ mod tests {
     #[test]
     fn all_tools_have_unique_names() {
         let tools = all_tools();
-        assert_eq!(tools.len(), 22);
+        assert_eq!(tools.len(), 23);
         let mut seen = HashSet::new();
         for t in &tools {
             assert!(seen.insert(t.name), "Duplicate tool name: {}", t.name);
@@ -491,33 +514,22 @@ mod tests {
     }
 
     #[test]
-    fn active_declarations_match_minimal_seven() {
+    fn active_declarations_match_dual_brain_two() {
         let payload = active_declarations();
         let decls = payload[0]["functionDeclarations"].as_array().unwrap();
-        assert_eq!(decls.len(), 7);
+        assert_eq!(decls.len(), 2);
         let names: HashSet<&str> = decls.iter().map(|d| d["name"].as_str().unwrap()).collect();
-        for expected in [
-            "capture_screen",
-            "click_at",
-            "drag_mouse",
-            "scroll",
-            "type_text",
-            "press_key",
-            "hotkey",
-        ] {
-            assert!(names.contains(expected), "Missing active tool: {expected}");
-        }
+        assert!(names.contains("capture_screen"));
+        assert!(names.contains("run_computer_task"));
+        assert!(!is_enabled("click_at"));
         assert!(!is_enabled("inspect_uia"));
-        assert!(!is_enabled("launch_app"));
-        assert!(!is_enabled("set_window_state"));
     }
 
     #[test]
     fn summary_mentions_counts_and_groups() {
         let s = active_summary();
-        assert!(s.starts_with("7/22 tools registered"));
+        assert!(s.starts_with("2/23 tools registered"));
         assert!(s.contains("vision:capture_screen"));
-        assert!(s.contains("mouse:click_at"));
-        assert!(s.contains("keyboard:hotkey"));
+        assert!(s.contains("vision:run_computer_task"));
     }
 }
