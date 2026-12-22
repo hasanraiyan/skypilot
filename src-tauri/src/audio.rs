@@ -6,6 +6,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+const TARGET_RATE: usize = 16000;
+/// 100 ms per WebSocket audio packet (1600 samples * 2 bytes = 3200 bytes PCM).
+/// Cuts JSON frame overhead ~10x compared to forwarding raw cpal callbacks.
+const BATCH_SAMPLES: usize = 1600;
+/// Keep 2x 100 ms pre-roll chunks so the first syllable is never clipped when VAD opens.
+const PREROLL_CHUNKS: usize = 2;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VadEvent {
     SpeechStarted,
@@ -60,7 +67,9 @@ impl AudioPlayer {
         let device = chosen
             .or_else(|| host.default_output_device())
             .ok_or_else(|| "No default audio output device found.".to_string())?;
-        let device_name = device.name().unwrap_or_else(|_| "Unknown Speaker".to_string());
+        let device_name = device
+            .name()
+            .unwrap_or_else(|_| "Unknown Speaker".to_string());
         let supported = device
             .default_output_config()
             .map_err(|e| format!("Audio output config failed for '{device_name}': {e}"))?;
@@ -90,7 +99,9 @@ impl AudioPlayer {
                     err_fn,
                     None,
                 )
-                .map_err(|e| format!("build_output_stream(f32) failed for '{device_name}': {e}"))?,
+                .map_err(|e| {
+                    format!("build_output_stream(f32) failed for '{device_name}': {e}")
+                })?,
             SampleFormat::I16 => device
                 .build_output_stream(
                     &config,
@@ -107,8 +118,14 @@ impl AudioPlayer {
                     err_fn,
                     None,
                 )
-                .map_err(|e| format!("build_output_stream(i16) failed for '{device_name}': {e}"))?,
-            other => return Err(format!("Unsupported output format on '{device_name}': {other:?}")),
+                .map_err(|e| {
+                    format!("build_output_stream(i16) failed for '{device_name}': {e}")
+                })?,
+            other => {
+                return Err(format!(
+                    "Unsupported output format on '{device_name}': {other:?}"
+                ))
+            }
         };
 
         stream
@@ -164,67 +181,147 @@ impl AudioPlayer {
     }
 }
 
-/// Lightweight local RMS Voice Activity Detector used to arm a 1-shot screen snapshot
-/// when the user begins/finishes speaking without running continuous idle video.
-struct LocalVad {
+/// Computes RMS loudness of a mono PCM chunk (0.0..=1.0).
+pub fn rms_level(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum_sq: f32 = samples.iter().map(|s| s * s).sum();
+    (sum_sq / samples.len() as f32).sqrt()
+}
+
+/// Silence-gated, 100 ms-batched mic pipeline:
+/// - Never transmits pure silence/HFP hiss (0 audio tokens when quiet).
+/// - Buffers 200 ms pre-roll so the opening syllable isn't cut off.
+/// - Emits `SpeechStarted` / `SpeechEnded` so `agent.rs` sends `audioStreamEnd: true`.
+struct GatedMicPipeline {
+    batch: Vec<f32>,
+    preroll: VecDeque<String>,
     speaking: bool,
-    speech_started_at: Option<Instant>,
+    voiced_since: Option<Instant>,
     last_voiced_at: Option<Instant>,
 }
 
-impl LocalVad {
-    const THRESHOLD: f32 = 0.025;
-    const MIN_SPEECH: Duration = Duration::from_millis(120);
-    const END_SILENCE: Duration = Duration::from_millis(380);
+impl GatedMicPipeline {
+    const THRESHOLD: f32 = 0.022;
+    const MIN_SPEECH: Duration = Duration::from_millis(100);
+    const END_SILENCE: Duration = Duration::from_millis(550);
 
     fn new() -> Self {
         Self {
+            batch: Vec::with_capacity(BATCH_SAMPLES * 2),
+            preroll: VecDeque::with_capacity(PREROLL_CHUNKS),
             speaking: false,
-            speech_started_at: None,
+            voiced_since: None,
             last_voiced_at: None,
         }
     }
 
-    fn process(&mut self, mono: &[f32]) -> Option<VadEvent> {
-        if mono.is_empty() {
-            return None;
-        }
-        let sum_sq: f32 = mono.iter().map(|s| s * s).sum();
-        let rms = (sum_sq / mono.len() as f32).sqrt();
-        let now = Instant::now();
-
-        if rms >= Self::THRESHOLD {
-            self.last_voiced_at = Some(now);
-            let started = *self.speech_started_at.get_or_insert(now);
-            if !self.speaking && now.duration_since(started) >= Self::MIN_SPEECH {
-                self.speaking = true;
-                return Some(VadEvent::SpeechStarted);
-            }
-        } else if let Some(last) = self.last_voiced_at {
-            if now.duration_since(last) >= Self::END_SILENCE {
-                let was_speaking = self.speaking;
-                self.speaking = false;
-                self.speech_started_at = None;
-                self.last_voiced_at = None;
-                if was_speaking {
-                    return Some(VadEvent::SpeechEnded);
-                }
-            }
+    fn reset(&mut self) -> Option<VadEvent> {
+        self.batch.clear();
+        self.preroll.clear();
+        self.voiced_since = None;
+        self.last_voiced_at = None;
+        if self.speaking {
+            self.speaking = false;
+            Some(VadEvent::SpeechEnded)
         } else {
-            self.speech_started_at = None;
+            None
         }
-        None
+    }
+
+    fn push_resampled(&mut self, samples_16k: &[f32], now: Instant) -> (Vec<String>, Option<VadEvent>) {
+        let mut to_send = Vec::new();
+        let mut event = None;
+        self.batch.extend_from_slice(samples_16k);
+
+        while self.batch.len() >= BATCH_SAMPLES {
+            let chunk: Vec<f32> = self.batch.drain(..BATCH_SAMPLES).collect();
+            let rms = rms_level(&chunk);
+            let b64 = encode_pcm16_b64(&chunk);
+
+            if rms >= Self::THRESHOLD {
+                self.last_voiced_at = Some(now);
+                let started = *self.voiced_since.get_or_insert(now);
+                if !self.speaking && now.duration_since(started) >= Self::MIN_SPEECH {
+                    self.speaking = true;
+                    event = Some(VadEvent::SpeechStarted);
+                    // Flush pre-roll so the beginning of the word is preserved
+                    while let Some(pre) = self.preroll.pop_front() {
+                        to_send.push(pre);
+                    }
+                    to_send.push(b64);
+                } else if self.speaking {
+                    to_send.push(b64);
+                } else {
+                    self.push_preroll(b64);
+                }
+            } else if self.speaking {
+                // Keep sending brief tail hangover until END_SILENCE elapses
+                to_send.push(b64);
+                if let Some(last) = self.last_voiced_at {
+                    if now.duration_since(last) >= Self::END_SILENCE {
+                        self.speaking = false;
+                        self.voiced_since = None;
+                        self.last_voiced_at = None;
+                        self.preroll.clear();
+                        event = Some(VadEvent::SpeechEnded);
+                    }
+                }
+            } else {
+                // Quiet: hold only pre-roll locally, transmit 0 bytes!
+                self.voiced_since = None;
+                self.push_preroll(b64);
+            }
+        }
+
+        (to_send, event)
+    }
+
+    fn push_preroll(&mut self, b64: String) {
+        if self.preroll.len() >= PREROLL_CHUNKS {
+            self.preroll.pop_front();
+        }
+        self.preroll.push_back(b64);
     }
 }
 
+fn encode_pcm16_b64(samples: &[f32]) -> String {
+    let mut bytes = Vec::with_capacity(samples.len() * 2);
+    for &s in samples {
+        let s16 = (s.clamp(-1.0, 1.0) * 32767.0) as i16;
+        bytes.extend_from_slice(&s16.to_le_bytes());
+    }
+    BASE64.encode(bytes)
+}
+
+fn resample_to_16k(mono: &[f32], in_rate: u32) -> Vec<f32> {
+    if mono.is_empty() || in_rate == TARGET_RATE as u32 {
+        return mono.to_vec();
+    }
+    let ratio = in_rate as f64 / TARGET_RATE as f64;
+    let out_len = (mono.len() as f64 / ratio).floor() as usize;
+    let mut out = Vec::with_capacity(out_len);
+    for i in 0..out_len {
+        let src_pos = i as f64 * ratio;
+        let idx = src_pos.floor() as usize;
+        let frac = (src_pos - idx as f64) as f32;
+        let s0 = mono.get(idx).copied().unwrap_or(0.0);
+        let s1 = mono.get(idx + 1).copied().unwrap_or(s0);
+        out.push(s0 + (s1 - s0) * frac);
+    }
+    out
+}
+
 /// Captures microphone audio (matching `preferred_name` if provided, otherwise default),
-/// resamples to 16 kHz mono 16-bit PCM, honors `mic_muted`, runs local RMS VAD,
-/// and sends base64 audio chunks + VAD events.
+/// resamples to 16 kHz mono, batches into 100 ms silence-gated chunks, shields against
+/// AI playback echo (`ai_speaking`), honors `mic_muted`, and emits `VadEvent` transitions.
 pub fn start_mic_stream_16k(
     tx: tokio::sync::mpsc::UnboundedSender<String>,
     vad_tx: tokio::sync::mpsc::UnboundedSender<VadEvent>,
     preferred_name: Option<String>,
     mic_muted: Arc<AtomicBool>,
+    ai_speaking: Arc<AtomicBool>,
 ) -> Result<(cpal::Stream, String), String> {
     let host = cpal::default_host();
     let chosen = preferred_name.as_deref().and_then(|target| {
@@ -250,35 +347,36 @@ pub fn start_mic_stream_16k(
     let in_rate = supported.sample_rate().0;
     let channels = supported.channels() as usize;
     let summary = format!(
-        "{name} ({in_rate} Hz, {channels} ch, {:?})",
+        "{name} ({in_rate} Hz, {channels} ch, {:?}, 100ms silence-gated)",
         supported.sample_format()
     );
     let config: StreamConfig = supported.clone().into();
-    let ratio = in_rate as f64 / 16000.0;
     let err_fn = |_| {};
-    let vad = Arc::new(Mutex::new(LocalVad::new()));
+    let pipe = Arc::new(Mutex::new(GatedMicPipeline::new()));
 
     let handle_mono = move |mono: Vec<f32>| {
-        if mono.is_empty() || mic_muted.load(Ordering::SeqCst) {
+        if mono.is_empty() {
             return;
         }
-        if let Ok(mut v) = vad.lock() {
-            if let Some(ev) = v.process(&mono) {
-                let _ = vad_tx.send(ev);
+        // Half-duplex echo shield + mute: flush cleanly without streaming silence/echo!
+        if mic_muted.load(Ordering::SeqCst) || ai_speaking.load(Ordering::SeqCst) {
+            if let Ok(mut p) = pipe.lock() {
+                if let Some(ev) = p.reset() {
+                    let _ = vad_tx.send(ev);
+                }
+            }
+            return;
+        }
+        let samples_16k = resample_to_16k(&mono, in_rate);
+        if let Ok(mut p) = pipe.lock() {
+            let (chunks, ev) = p.push_resampled(&samples_16k, Instant::now());
+            for b64 in chunks {
+                let _ = tx.send(b64);
+            }
+            if let Some(e) = ev {
+                let _ = vad_tx.send(e);
             }
         }
-        let out_len = ((mono.len() as f64) / ratio).floor() as usize;
-        if out_len == 0 {
-            return;
-        }
-        let mut bytes = Vec::with_capacity(out_len * 2);
-        for i in 0..out_len {
-            let src_idx = ((i as f64) * ratio).floor() as usize;
-            let sample = mono.get(src_idx).copied().unwrap_or(0.0).clamp(-1.0, 1.0);
-            let s16 = (sample * 32767.0) as i16;
-            bytes.extend_from_slice(&s16.to_le_bytes());
-        }
-        let _ = tx.send(BASE64.encode(bytes));
     };
 
     let stream = match supported.sample_format() {
@@ -329,4 +427,49 @@ pub fn start_mic_stream_16k(
         .play()
         .map_err(|e| format!("Mic stream play failed for '{name}': {e}"))?;
     Ok((stream, summary))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silence_never_transmits_and_speech_triggers_preroll_and_end() {
+        let mut pipe = GatedMicPipeline::new();
+        let t0 = Instant::now();
+        let silent = vec![0.002f32; BATCH_SAMPLES];
+        let loud = vec![0.15f32; BATCH_SAMPLES];
+
+        // 300 ms of silence -> 0 packets sent
+        let (out1, ev1) = pipe.push_resampled(&silent, t0);
+        assert!(out1.is_empty());
+        assert_eq!(ev1, None);
+        let (out2, ev2) = pipe.push_resampled(&silent, t0 + Duration::from_millis(100));
+        assert!(out2.is_empty());
+        assert_eq!(ev2, None);
+
+        // First loud chunk arms voiced_since, second loud chunk (>100 ms) opens gate + flushes pre-roll
+        let (out3, ev3) = pipe.push_resampled(&loud, t0 + Duration::from_millis(200));
+        assert!(out3.is_empty());
+        assert_eq!(ev3, None);
+        let (out4, ev4) = pipe.push_resampled(&loud, t0 + Duration::from_millis(320));
+        assert_eq!(ev4, Some(VadEvent::SpeechStarted));
+        assert!(out4.len() >= 2, "expected pre-roll + current chunk");
+
+        // Silence past END_SILENCE emits SpeechEnded
+        let (_, ev5) = pipe.push_resampled(&silent, t0 + Duration::from_millis(950));
+        assert_eq!(ev5, Some(VadEvent::SpeechEnded));
+
+        // Back to silence -> 0 packets sent again
+        let (out6, ev6) = pipe.push_resampled(&silent, t0 + Duration::from_millis(1200));
+        assert!(out6.is_empty());
+        assert_eq!(ev6, None);
+    }
+
+    #[test]
+    fn resample_48k_to_16k_exact_length() {
+        let input = vec![0.5f32; 4800];
+        let out = resample_to_16k(&input, 48000);
+        assert_eq!(out.len(), 1600);
+    }
 }
