@@ -144,6 +144,18 @@ impl SharedState {
         }
     }
 
+    /// Broadcasts a visual FX event (edge glow, click ripple, drag trail) to the click-through overlay window.
+    pub fn emit_fx(&self, payload: serde_json::Value) {
+        let handle = self
+            .inner
+            .lock()
+            .ok()
+            .and_then(|inner| inner.app_handle.clone());
+        if let Some(app) = handle {
+            let _ = app.emit("skypilot://fx", payload);
+        }
+    }
+
     pub fn set_mic_muted(&self, muted: bool) {
         self.mic_muted.store(muted, Ordering::SeqCst);
         let (snapshot, handle) = {

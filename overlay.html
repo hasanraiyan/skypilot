@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>SkyPilot Overlay</title>
+    <style>
+      * { box-sizing: border-box; margin: 0; padding: 0; }
+      html, body {
+        width: 100vw;
+        height: 100vh;
+        overflow: hidden;
+        background: transparent !important;
+        pointer-events: none;
+        user-select: none;
+      }
+
+      /* Subtle glowing screen edge frame while SkyPilot is actively controlling */
+      #edge-glow {
+        position: fixed;
+        inset: 0;
+        border-radius: 10px;
+        border: 3px solid rgba(37, 99, 235, 0.72);
+        box-shadow:
+          inset 0 0 28px rgba(37, 99, 235, 0.34),
+          inset 0 0 6px rgba(96, 165, 250, 0.65);
+        opacity: 0;
+        transition: opacity 280ms ease;
+        pointer-events: none;
+      }
+      #edge-glow.active {
+        opacity: 1;
+        animation: edge-breathe 2.2s ease-in-out infinite;
+      }
+      @keyframes edge-breathe {
+        0%, 100% {
+          border-color: rgba(37, 99, 235, 0.55);
+          box-shadow:
+            inset 0 0 22px rgba(37, 99, 235, 0.25),
+            inset 0 0 5px rgba(96, 165, 250, 0.45);
+        }
+        50% {
+          border-color: rgba(59, 130, 246, 0.92);
+          box-shadow:
+            inset 0 0 38px rgba(37, 99, 235, 0.42),
+            inset 0 0 10px rgba(147, 197, 253, 0.85);
+        }
+      }
+
+      /* Click ripple ring + center dot */
+      .fx-click {
+        position: fixed;
+        width: 0;
+        height: 0;
+        pointer-events: none;
+      }
+      .fx-ring {
+        position: absolute;
+        left: 0;
+        top: 0;
+        width: 18px;
+        height: 18px;
+        border-radius: 999px;
+        border: 2.5px solid #2563eb;
+        box-shadow: 0 0 14px rgba(37, 99, 235, 0.75);
+        transform: translate(-50%, -50%) scale(0.4);
+        opacity: 0.95;
+        animation: ripple-out 720ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+      }
+      .fx-ring.second {
+        border-color: #60a5fa;
+        animation-delay: 110ms;
+      }
+      .fx-dot {
+        position: absolute;
+        left: 0;
+        top: 0;
+        width: 10px;
+        height: 10px;
+        border-radius: 999px;
+        background: #2563eb;
+        border: 2px solid #ffffff;
+        box-shadow: 0 0 10px rgba(37, 99, 235, 0.9);
+        transform: translate(-50%, -50%);
+        animation: dot-fade 820ms ease forwards;
+      }
+      .fx-label {
+        position: absolute;
+        left: 16px;
+        top: -12px;
+        max-width: 240px;
+        padding: 3px 9px;
+        border-radius: 999px;
+        background: rgba(15, 23, 42, 0.82);
+        color: #f8fafc;
+        font: 500 11px/1.3 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        animation: dot-fade 1150ms ease forwards;
+      }
+      @keyframes ripple-out {
+        0% { transform: translate(-50%, -50%) scale(0.4); opacity: 0.95; }
+        100% { transform: translate(-50%, -50%) scale(4.2); opacity: 0; }
+      }
+      @keyframes dot-fade {
+        0%, 60% { opacity: 1; }
+        100% { opacity: 0; }
+      }
+
+      /* Full-screen SVG layer for drag trails */
+      #trail-svg {
+        position: fixed;
+        inset: 0;
+        width: 100vw;
+        height: 100vh;
+        pointer-events: none;
+      }
+      .drag-line {
+        fill: none;
+        stroke: #2563eb;
+        stroke-width: 3;
+        stroke-linecap: round;
+        stroke-dasharray: 8 6;
+        filter: drop-shadow(0 0 6px rgba(37, 99, 235, 0.7));
+        animation: drag-fade 950ms ease forwards;
+      }
+      @keyframes drag-fade {
+        0%, 60% { opacity: 0.95; }
+        100% { opacity: 0; }
+      }
+    </style>
+  </head>
+  <body>
+    <div id="edge-glow"></div>
+    <svg id="trail-svg" viewBox="0 0 1000 1000" preserveAspectRatio="none"></svg>
+    <div id="fx-layer"></div>
+
+    <script type="module">
+      import { listen } from "@tauri-apps/api/event";
+
+      const glow = document.getElementById("edge-glow");
+      const fxLayer = document.getElementById("fx-layer");
+      const trailSvg = document.getElementById("trail-svg");
+
+      function spawnClick(nx, ny, clicks, label) {
+        const node = document.createElement("div");
+        node.className = "fx-click";
+        node.style.left = `${(nx / 10).toFixed(2)}vw`;
+        node.style.top = `${(ny / 10).toFixed(2)}vh`;
+
+        const r1 = document.createElement("div");
+        r1.className = "fx-ring";
+        node.appendChild(r1);
+
+        if (clicks >= 2) {
+          const r2 = document.createElement("div");
+          r2.className = "fx-ring second";
+          node.appendChild(r2);
+        }
+
+        const dot = document.createElement("div");
+        dot.className = "fx-dot";
+        node.appendChild(dot);
+
+        if (label) {
+          const tag = document.createElement("div");
+          tag.className = "fx-label";
+          tag.textContent = String(label).slice(0, 42);
+          node.appendChild(tag);
+        }
+
+        fxLayer.appendChild(node);
+        setTimeout(() => node.remove(), 1250);
+      }
+
+      function spawnDrag(x1, y1, x2, y2) {
+        const line = document.createElementNS("http://www.w3.org/2000/svg", "line");
+        line.setAttribute("class", "drag-line");
+        line.setAttribute("x1", String(x1));
+        line.setAttribute("y1", String(y1));
+        line.setAttribute("x2", String(x2));
+        line.setAttribute("y2", String(y2));
+        trailSvg.appendChild(line);
+        spawnClick(x1, y1, 1, "");
+        spawnClick(x2, y2, 1, "");
+        setTimeout(() => line.remove(), 1050);
+      }
+
+      listen("skypilot://fx", (ev) => {
+        const p = ev.payload || {};
+        if (p.type === "active") {
+          glow.classList.toggle("active", Boolean(p.on));
+        } else if (p.type === "click") {
+          spawnClick(p.x ?? 500, p.y ?? 500, p.clicks ?? 1, p.label ?? "");
+        } else if (p.type === "drag") {
+          spawnDrag(p.x1 ?? 0, p.y1 ?? 0, p.x2 ?? 0, p.y2 ?? 0);
+        }
+      });
+    </script>
+  </body>
+</html>

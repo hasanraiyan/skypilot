@@ -195,6 +195,15 @@ pub async fn run_computer_task(
     let mut history: Vec<String> = Vec::new();
     let mut prev_seq: u64 = 0;
 
+    struct FxActiveGuard<'a>(&'a SharedState);
+    impl<'a> Drop for FxActiveGuard<'a> {
+        fn drop(&mut self) {
+            self.0.emit_fx(json!({ "type": "active", "on": false }));
+        }
+    }
+    shared.emit_fx(json!({ "type": "active", "on": true }));
+    let _fx_guard = FxActiveGuard(shared);
+
     shared.log("ok", format!("ComputerAgent start: {goal}"));
     recorder.record_event("cu.start", json!({ "goal": goal, "maxSteps": max_steps, "model": PRIMARY_MODEL }));
 
@@ -302,6 +311,13 @@ pub async fn run_computer_task(
                 let button = action.get("button").and_then(|v| v.as_str()).unwrap_or("left");
                 let clicks = action.get("clicks").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
                 let (px, py) = norm_to_px(nx, ny, sw, sh);
+                shared.emit_fx(json!({
+                    "type": "click",
+                    "x": nx,
+                    "y": ny,
+                    "clicks": clicks,
+                    "label": reason,
+                }));
                 let res = input::click_at_ex(shared, px, py, button, clicks);
                 // Save marked frame for debugging.
                 let marked = overlay::annotate_jpeg_b64(&safe_b64, sw, sh, overlay::ActionMarker::Click { x: px, y: py });
@@ -318,16 +334,19 @@ pub async fn run_computer_task(
                 tokio::time::sleep(Duration::from_millis(320)).await;
             }
             "drag" => {
-                let (x1, y1) = norm_to_px(
-                    action.get("x1").and_then(|v| v.as_i64()).unwrap_or(0),
-                    action.get("y1").and_then(|v| v.as_i64()).unwrap_or(0),
-                    sw, sh,
-                );
-                let (x2, y2) = norm_to_px(
-                    action.get("x2").and_then(|v| v.as_i64()).unwrap_or(0),
-                    action.get("y2").and_then(|v| v.as_i64()).unwrap_or(0),
-                    sw, sh,
-                );
+                let nx1 = action.get("x1").and_then(|v| v.as_i64()).unwrap_or(0);
+                let ny1 = action.get("y1").and_then(|v| v.as_i64()).unwrap_or(0);
+                let nx2 = action.get("x2").and_then(|v| v.as_i64()).unwrap_or(0);
+                let ny2 = action.get("y2").and_then(|v| v.as_i64()).unwrap_or(0);
+                shared.emit_fx(json!({
+                    "type": "drag",
+                    "x1": nx1,
+                    "y1": ny1,
+                    "x2": nx2,
+                    "y2": ny2,
+                }));
+                let (x1, y1) = norm_to_px(nx1, ny1, sw, sh);
+                let (x2, y2) = norm_to_px(nx2, ny2, sw, sh);
                 if let Err(e) = input::drag_mouse(shared, x1, y1, x2, y2, 260) {
                     return json!({ "ok": false, "error": e, "steps": step });
                 }

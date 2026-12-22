@@ -421,6 +421,51 @@ pub fn run() {
                 }
             }
 
+            // Spawn transparent click-through full-screen FX overlay (excluded from screenshots!)
+            if let Ok(Some(mon)) = app.primary_monitor() {
+                let scale = mon.scale_factor();
+                let log_w = mon.size().width as f64 / scale;
+                let log_h = mon.size().height as f64 / scale;
+                let fx_url = tauri::WebviewUrl::App("overlay.html".into());
+                if let Ok(ov) = tauri::WebviewWindowBuilder::new(app, "overlay", fx_url)
+                    .title("SkyPilot FX")
+                    .inner_size(log_w, log_h)
+                    .position(mon.position().x as f64 / scale, mon.position().y as f64 / scale)
+                    .transparent(true)
+                    .decorations(false)
+                    .shadow(false)
+                    .always_on_top(true)
+                    .skip_taskbar(true)
+                    .focused(false)
+                    .resizable(false)
+                    .build()
+                {
+                    let _ = ov.set_ignore_cursor_events(true);
+                    if let Ok(hwnd) = ov.hwnd() {
+                        use windows::Win32::Foundation::HWND;
+                        use windows::Win32::UI::WindowsAndMessaging::{
+                            GetWindowLongPtrW, SetWindowDisplayAffinity, SetWindowLongPtrW,
+                            GWL_EXSTYLE, WDA_EXCLUDEFROMCAPTURE, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+                            WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+                        };
+                        unsafe {
+                            let h = HWND(hwnd.0);
+                            let ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
+                            SetWindowLongPtrW(
+                                h,
+                                GWL_EXSTYLE,
+                                ex | WS_EX_LAYERED.0 as isize
+                                    | WS_EX_TRANSPARENT.0 as isize
+                                    | WS_EX_NOACTIVATE.0 as isize
+                                    | WS_EX_TOOLWINDOW.0 as isize,
+                            );
+                            let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
+                        }
+                    }
+                    shared_for_setup.log("ok", "Click-through FX overlay ready (WDA_EXCLUDEFROMCAPTURE)");
+                }
+            }
+
             shared_for_setup.log("info", "SkyPilot ready (Medium Integrity / UIPI respected)");
             Ok(())
         })
