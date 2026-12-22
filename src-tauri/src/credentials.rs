@@ -1,0 +1,68 @@
+use std::ptr::null_mut;
+use windows::core::{PCWSTR, PWSTR};
+use windows::Win32::Security::Credentials::{
+    CredDeleteW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE,
+    CRED_TYPE_GENERIC,
+};
+
+const TARGET_NAME: &str = "SkyPilot/GeminiLiveApiKey";
+
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// Saves the Gemini Live API key in Windows Credential Manager (never plaintext disk or logs).
+pub fn save_api_key(api_key: &str) -> Result<(), String> {
+    let trimmed = api_key.trim();
+    if trimmed.is_empty() {
+        return Err("API key cannot be empty.".to_string());
+    }
+    let mut target = to_wide(TARGET_NAME);
+    let mut user = to_wide("skypilot");
+    let mut secret_bytes = trimmed.as_bytes().to_vec();
+
+    let cred = CREDENTIALW {
+        Flags: Default::default(),
+        Type: CRED_TYPE_GENERIC,
+        TargetName: PWSTR(target.as_mut_ptr()),
+        Comment: PWSTR::null(),
+        LastWritten: Default::default(),
+        CredentialBlobSize: secret_bytes.len() as u32,
+        CredentialBlob: secret_bytes.as_mut_ptr(),
+        Persist: CRED_PERSIST_LOCAL_MACHINE,
+        AttributeCount: 0,
+        Attributes: null_mut(),
+        TargetAlias: PWSTR::null(),
+        UserName: PWSTR(user.as_mut_ptr()),
+    };
+
+    unsafe {
+        CredWriteW(&cred, 0).map_err(|e| format!("Windows Credential Manager write failed: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Returns whether a Gemini Live API key is stored (without exposing the secret to the frontend).
+pub fn has_api_key() -> bool {
+    let target = to_wide(TARGET_NAME);
+    unsafe {
+        let mut pcred: *mut CREDENTIALW = null_mut();
+        if CredReadW(PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, 0, &mut pcred).is_ok() {
+            if !pcred.is_null() {
+                CredFree(pcred as *const _);
+            }
+            return true;
+        }
+    }
+    false
+}
+
+/// Deletes the stored Gemini Live API key from Windows Credential Manager.
+pub fn delete_api_key() -> Result<(), String> {
+    let target = to_wide(TARGET_NAME);
+    unsafe {
+        CredDeleteW(PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, 0)
+            .map_err(|e| format!("Credential delete failed: {e}"))?;
+    }
+    Ok(())
+}

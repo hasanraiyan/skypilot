@@ -1,0 +1,335 @@
+mod capture;
+mod credentials;
+mod input;
+mod safety;
+mod state;
+mod uia;
+mod windows_api;
+
+use capture::CaptureResult;
+use serde::Serialize;
+use state::{SessionStatus, SharedState, StateSnapshot};
+use std::process::Command;
+use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{Manager, State};
+use uia::UiaSnapshot;
+use windows_api::WindowInfo;
+
+struct AppCtx {
+    shared: Arc<SharedState>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SmokeTestResult {
+    capture: CaptureResult,
+    verified: bool,
+    verification_note: String,
+}
+
+#[tauri::command]
+fn get_state(ctx: State<'_, AppCtx>) -> StateSnapshot {
+    ctx.shared.snapshot()
+}
+
+#[tauri::command]
+fn start_session(ctx: State<'_, AppCtx>) -> StateSnapshot {
+    ctx.shared
+        .transition(SessionStatus::Active, Some("User started session".to_string()), None);
+    ctx.shared.snapshot()
+}
+
+#[tauri::command]
+fn pause_session(ctx: State<'_, AppCtx>) -> StateSnapshot {
+    ctx.shared
+        .transition(SessionStatus::Paused, Some("User paused session".to_string()), None);
+    ctx.shared.snapshot()
+}
+
+#[tauri::command]
+fn stop_session(ctx: State<'_, AppCtx>) -> StateSnapshot {
+    ctx.shared
+        .transition(SessionStatus::Stopped, Some("User clicked Stop".to_string()), Some(0.0));
+    ctx.shared.snapshot()
+}
+
+#[tauri::command]
+fn list_windows() -> Vec<WindowInfo> {
+    windows_api::list_windows()
+}
+
+#[tauri::command]
+fn get_active_window() -> Option<WindowInfo> {
+    windows_api::get_active_window()
+}
+
+#[tauri::command]
+fn focus_window(ctx: State<'_, AppCtx>, hwnd: isize) -> Result<(), String> {
+    let res = windows_api::focus_window(hwnd);
+    if res.is_ok() {
+        ctx.shared.log("info", format!("Focused window 0x{hwnd:x}"));
+    } else if let Err(ref e) = res {
+        ctx.shared.log("warn", e.clone());
+    }
+    res
+}
+
+#[tauri::command]
+fn set_window_state(hwnd: isize, action: String) -> Result<(), String> {
+    windows_api::set_window_state(hwnd, &action)
+}
+
+#[tauri::command]
+fn capture_target(ctx: State<'_, AppCtx>, hwnd: Option<isize>) -> Result<CaptureResult, String> {
+    let res = capture::capture_single_frame(hwnd)?;
+    ctx.shared.set_last_capture_ms(res.capture_ms);
+    ctx.shared.log(
+        "ok",
+        format!(
+            "WGC captured {}×{} in {:.1} ms (+{:.1} ms PNG)",
+            res.width, res.height, res.capture_ms, res.encode_ms
+        ),
+    );
+    Ok(res)
+}
+
+#[tauri::command]
+fn inspect_window_uia(ctx: State<'_, AppCtx>, hwnd: isize) -> Result<UiaSnapshot, String> {
+    let snap = uia::inspect_window(hwnd, 60, 400)?;
+    ctx.shared.log(
+        "info",
+        format!(
+            "UIA found {} controls in {:.1} ms{}",
+            snap.element_count,
+            snap.elapsed_ms,
+            if snap.truncated { " (capped)" } else { "" }
+        ),
+    );
+    Ok(snap)
+}
+
+#[tauri::command]
+fn uia_invoke_element(
+    ctx: State<'_, AppCtx>,
+    hwnd: isize,
+    name: String,
+    control_type: String,
+    fallback_x: i32,
+    fallback_y: i32,
+) -> Result<String, String> {
+    if !ctx.shared.is_active() {
+        return Err("Start an Active session before invoking controls.".to_string());
+    }
+    match uia::invoke_by_name(hwnd, name.clone(), control_type) {
+        Ok(msg) => {
+            ctx.shared.log("ok", msg.clone());
+            Ok(msg)
+        }
+        Err(_) => {
+            input::click_at(&ctx.shared, fallback_x, fallback_y)?;
+            let msg = format!("Clicked '{name}' via SendInput fallback ({fallback_x}, {fallback_y})");
+            ctx.shared.log("warn", msg.clone());
+            Ok(msg)
+        }
+    }
+}
+
+#[tauri::command]
+fn type_text(ctx: State<'_, AppCtx>, text: String, prefer_paste: Option<bool>) -> Result<usize, String> {
+    if !ctx.shared.is_active() {
+        return Err("Start an Active session before injecting keyboard input.".to_string());
+    }
+    let count = if prefer_paste.unwrap_or(true) {
+        input::paste_text(&ctx.shared, &text)?
+    } else {
+        input::type_text(&ctx.shared, &text)?
+    };
+    ctx.shared.log("ok", format!("Inserted {count} characters"));
+    Ok(count)
+}
+
+#[tauri::command]
+fn has_gemini_api_key() -> bool {
+    credentials::has_api_key()
+}
+
+#[tauri::command]
+fn save_gemini_api_key(ctx: State<'_, AppCtx>, api_key: String) -> Result<(), String> {
+    credentials::save_api_key(&api_key)?;
+    ctx.shared
+        .log("ok", "Saved Gemini Live API key in Windows Credential Manager (redacted)");
+    Ok(())
+}
+
+#[tauri::command]
+fn delete_gemini_api_key(ctx: State<'_, AppCtx>) -> Result<(), String> {
+    credentials::delete_api_key()?;
+    ctx.shared
+        .log("info", "Removed Gemini Live API key from Windows Credential Manager");
+    Ok(())
+}
+
+/// Verified end-to-end smoke test:
+/// Launches Notepad, focuses it, pastes exact text cleanly, verifies via UIA, and captures WGC proof.
+#[tauri::command]
+fn run_notepad_smoke_test(ctx: State<'_, AppCtx>) -> Result<SmokeTestResult, String> {
+    if !ctx.shared.is_active() {
+        ctx.shared.transition(
+            SessionStatus::Active,
+            Some("Verified Notepad smoke test started".to_string()),
+            None,
+        );
+    }
+    ctx.shared.log("info", "Launching notepad.exe…");
+    Command::new("notepad.exe")
+        .spawn()
+        .map_err(|e| format!("Failed to launch notepad.exe: {e}"))?;
+
+    thread::sleep(Duration::from_millis(900));
+    if !ctx.shared.is_active() {
+        return Err("Smoke test cancelled before input.".to_string());
+    }
+
+    let notepad_hwnd = windows_api::list_windows()
+        .into_iter()
+        .find(|w| w.process_name.eq_ignore_ascii_case("notepad.exe"))
+        .map(|w| w.hwnd);
+
+    if let Some(hwnd) = notepad_hwnd {
+        let _ = windows_api::focus_window(hwnd);
+        thread::sleep(Duration::from_millis(250));
+    }
+
+    let expected = "Hello from SkyPilot — WGC + UIA + SendInput verified!";
+    let count = input::paste_text(&ctx.shared, expected)?;
+    ctx.shared.log("ok", format!("Inserted {count} chars cleanly into Notepad"));
+
+    thread::sleep(Duration::from_millis(250));
+
+    // Verify result via Windows UI Automation text readback
+    let (verified, verification_note) = match notepad_hwnd.map(uia::read_primary_text) {
+        Some(Ok(actual)) if actual.contains(expected) => {
+            (true, "UIA verified exact text match inside Notepad".to_string())
+        }
+        Some(Ok(actual)) => {
+            let preview: String = actual.chars().take(60).collect();
+            (false, format!("UIA mismatch — read: \"{preview}\""))
+        }
+        Some(Err(e)) => (false, format!("UIA read skipped: {e}")),
+        None => (false, "Notepad HWND not found for UIA verification".to_string()),
+    };
+
+    ctx.shared.log(
+        if verified { "ok" } else { "warn" },
+        verification_note.clone(),
+    );
+
+    let capture = capture::capture_single_frame(notepad_hwnd)?;
+    ctx.shared.set_last_capture_ms(capture.capture_ms);
+    ctx.shared.transition(
+        SessionStatus::Idle,
+        Some(if verified {
+            "Smoke test PASSED (verified via UIA + WGC)".to_string()
+        } else {
+            "Smoke test completed (see verification note)".to_string()
+        }),
+        None,
+    );
+
+    Ok(SmokeTestResult {
+        capture,
+        verified,
+        verification_note,
+    })
+}
+
+pub fn run() {
+    let shared = SharedState::new();
+    let shared_for_hooks = Arc::clone(&shared);
+    let shared_for_setup = Arc::clone(&shared);
+
+    tauri::Builder::default()
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .manage(AppCtx { shared })
+        .setup(move |app| {
+            shared_for_setup.set_app_handle(app.handle().clone());
+            safety::spawn_safety_hooks(shared_for_hooks);
+
+            let toggle_item = MenuItem::with_id(app, "toggle", "Show / Hide SkyPilot", true, None::<&str>)?;
+            let pause_item = MenuItem::with_id(app, "pause", "Pause Session", true, None::<&str>)?;
+            let stop_item = MenuItem::with_id(app, "stop", "Emergency Stop", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&toggle_item, &pause_item, &stop_item, &quit_item])?;
+
+            let shared_for_tray = Arc::clone(&shared_for_setup);
+            TrayIconBuilder::new()
+                .icon(app.default_window_icon().cloned().unwrap())
+                .tooltip("SkyPilot (Ctrl+Shift+Space)")
+                .menu(&menu)
+                .on_menu_event(move |app, event| match event.id.as_ref() {
+                    "toggle" => toggle_main_window(app),
+                    "pause" => shared_for_tray.transition(
+                        SessionStatus::Paused,
+                        Some("Paused from tray".to_string()),
+                        None,
+                    ),
+                    "stop" => shared_for_tray.transition(
+                        SessionStatus::Stopped,
+                        Some("Stopped from tray".to_string()),
+                        Some(0.0),
+                    ),
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        toggle_main_window(tray.app_handle());
+                    }
+                })
+                .build(app)?;
+
+            shared_for_setup.log("info", "SkyPilot ready (Medium Integrity / UIPI respected)");
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_state,
+            start_session,
+            pause_session,
+            stop_session,
+            list_windows,
+            get_active_window,
+            focus_window,
+            set_window_state,
+            capture_target,
+            inspect_window_uia,
+            uia_invoke_element,
+            type_text,
+            has_gemini_api_key,
+            save_gemini_api_key,
+            delete_gemini_api_key,
+            run_notepad_smoke_test
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running SkyPilot");
+}
+
+fn toggle_main_window(app: &tauri::AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let visible = win.is_visible().unwrap_or(false);
+        if visible {
+            let _ = win.hide();
+        } else {
+            let _ = win.show();
+            let _ = win.set_focus();
+        }
+    }
+}

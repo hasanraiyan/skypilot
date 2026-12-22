@@ -1,0 +1,291 @@
+use serde::Serialize;
+use std::time::{Duration, Instant};
+use windows::core::{BSTR, Interface};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
+    IUIAutomationTextPattern, IUIAutomationValuePattern, TreeScope_Descendants,
+    UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
+    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_HyperlinkControlTypeId,
+    UIA_InvokePatternId, UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId,
+    UIA_TabItemControlTypeId, UIA_TextPatternId, UIA_ValuePatternId,
+};
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiaElementInfo {
+    pub index: usize,
+    pub name: String,
+    pub control_type: String,
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub is_enabled: bool,
+    pub supports_invoke: bool,
+    pub supports_value: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UiaSnapshot {
+    pub hwnd: isize,
+    pub element_count: usize,
+    pub elapsed_ms: f64,
+    pub truncated: bool,
+    pub elements: Vec<UiaElementInfo>,
+}
+
+fn control_type_label(id: i32) -> Option<&'static str> {
+    match id {
+        x if x == UIA_ButtonControlTypeId.0 => Some("Button"),
+        x if x == UIA_EditControlTypeId.0 => Some("Edit"),
+        x if x == UIA_DocumentControlTypeId.0 => Some("Document"),
+        x if x == UIA_MenuItemControlTypeId.0 => Some("MenuItem"),
+        x if x == UIA_TabItemControlTypeId.0 => Some("TabItem"),
+        x if x == UIA_CheckBoxControlTypeId.0 => Some("CheckBox"),
+        x if x == UIA_ComboBoxControlTypeId.0 => Some("ComboBox"),
+        x if x == UIA_ListItemControlTypeId.0 => Some("ListItem"),
+        x if x == UIA_HyperlinkControlTypeId.0 => Some("Hyperlink"),
+        _ => None,
+    }
+}
+
+fn with_uia<T, F>(f: F) -> Result<T, String>
+where
+    F: FnOnce(&IUIAutomation) -> Result<T, String> + Send + 'static,
+    T: Send + 'static,
+{
+    std::thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let res = (|| {
+            let uia: IUIAutomation =
+                CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+                    .map_err(|e| format!("Failed to create CUIAutomation: {e}"))?;
+            f(&uia)
+        })();
+        CoUninitialize();
+        res
+    })
+    .join()
+    .map_err(|_| "UIA worker thread panicked".to_string())?
+}
+
+/// Inspects interactive UI Automation controls for a target window with strict
+/// count and time budgets so complex apps (Chrome/VS Code) never stall.
+pub fn inspect_window(hwnd: isize, max_elements: usize, budget_ms: u64) -> Result<UiaSnapshot, String> {
+    with_uia(move |uia| unsafe {
+        let start = Instant::now();
+        let budget = Duration::from_millis(budget_ms);
+        let root = uia
+            .ElementFromHandle(HWND(hwnd as *mut _))
+            .map_err(|e| format!("ElementFromHandle failed: {e}"))?;
+        let condition = uia
+            .CreateTrueCondition()
+            .map_err(|e| format!("CreateTrueCondition failed: {e}"))?;
+        let arr = root
+            .FindAll(TreeScope_Descendants, &condition)
+            .map_err(|e| format!("FindAll failed: {e}"))?;
+        let total = arr.Length().unwrap_or(0) as usize;
+
+        let mut elements = Vec::new();
+        let mut truncated = false;
+
+        for i in 0..total {
+            if start.elapsed() >= budget || elements.len() >= max_elements {
+                truncated = true;
+                break;
+            }
+            let Ok(el) = arr.GetElement(i as i32) else {
+                continue;
+            };
+            let Ok(ct) = el.CurrentControlType() else {
+                continue;
+            };
+            let Some(label) = control_type_label(ct.0) else {
+                continue;
+            };
+            let name = el
+                .CurrentName()
+                .map(|b| b.to_string().trim().to_string())
+                .unwrap_or_default();
+            let rect = el.CurrentBoundingRectangle().unwrap_or_default();
+            let width = rect.right - rect.left;
+            let height = rect.bottom - rect.top;
+            if width <= 0 || height <= 0 {
+                continue;
+            }
+            if name.is_empty() && label != "Edit" && label != "Document" {
+                continue;
+            }
+
+            let is_enabled = el.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(true);
+            let supports_invoke = el.GetCurrentPattern(UIA_InvokePatternId).is_ok();
+            let supports_value = el.GetCurrentPattern(UIA_ValuePatternId).is_ok();
+
+            elements.push(UiaElementInfo {
+                index: elements.len(),
+                name: if name.is_empty() { format!("({label})") } else { name },
+                control_type: label.to_string(),
+                x: rect.left,
+                y: rect.top,
+                width,
+                height,
+                is_enabled,
+                supports_invoke,
+                supports_value,
+            });
+        }
+
+        Ok(UiaSnapshot {
+            hwnd,
+            element_count: elements.len(),
+            elapsed_ms: start.elapsed().as_secs_f64() * 1000.0,
+            truncated,
+            elements,
+        })
+    })
+}
+
+/// Reads visible text from the first Document or Edit control inside a window
+/// (used to verify actions like typing into Notepad).
+pub fn read_primary_text(hwnd: isize) -> Result<String, String> {
+    with_uia(move |uia| unsafe {
+        let root = uia
+            .ElementFromHandle(HWND(hwnd as *mut _))
+            .map_err(|e| format!("ElementFromHandle failed: {e}"))?;
+        let condition = uia
+            .CreateTrueCondition()
+            .map_err(|e| format!("CreateTrueCondition failed: {e}"))?;
+        let arr = root
+            .FindAll(TreeScope_Descendants, &condition)
+            .map_err(|e| format!("FindAll failed: {e}"))?;
+        let total = arr.Length().unwrap_or(0).min(400) as usize;
+
+        for i in 0..total {
+            let Ok(el) = arr.GetElement(i as i32) else {
+                continue;
+            };
+            let Ok(ct) = el.CurrentControlType() else {
+                continue;
+            };
+            if ct.0 != UIA_DocumentControlTypeId.0 && ct.0 != UIA_EditControlTypeId.0 {
+                continue;
+            }
+            if let Some(txt) = extract_element_text(&el) {
+                if !txt.trim().is_empty() {
+                    return Ok(txt);
+                }
+            }
+        }
+        Err("No readable Document/Edit text found via UIA.".to_string())
+    })
+}
+
+unsafe fn extract_element_text(el: &IUIAutomationElement) -> Option<String> {
+    if let Ok(pat) = el.GetCurrentPattern(UIA_TextPatternId) {
+        if let Ok(tp) = pat.cast::<IUIAutomationTextPattern>() {
+            if let Ok(range) = tp.DocumentRange() {
+                if let Ok(text) = range.GetText(4096) {
+                    return Some(text.to_string());
+                }
+            }
+        }
+    }
+    if let Ok(pat) = el.GetCurrentPattern(UIA_ValuePatternId) {
+        if let Ok(vp) = pat.cast::<IUIAutomationValuePattern>() {
+            if let Ok(val) = vp.CurrentValue() {
+                return Some(val.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Invokes a named control semantically via UIA InvokePattern.
+/// Returns the bounding center `(cx, cy)` if the caller wants to fall back to `click_at`.
+pub fn invoke_by_name(hwnd: isize, target_name: String, control_type: String) -> Result<String, String> {
+    with_uia(move |uia| unsafe {
+        let root = uia
+            .ElementFromHandle(HWND(hwnd as *mut _))
+            .map_err(|e| format!("ElementFromHandle failed: {e}"))?;
+        let condition = uia
+            .CreateTrueCondition()
+            .map_err(|e| format!("CreateTrueCondition failed: {e}"))?;
+        let arr = root
+            .FindAll(TreeScope_Descendants, &condition)
+            .map_err(|e| format!("FindAll failed: {e}"))?;
+        let total = arr.Length().unwrap_or(0).min(800) as usize;
+
+        for i in 0..total {
+            let Ok(el) = arr.GetElement(i as i32) else {
+                continue;
+            };
+            let Ok(ct) = el.CurrentControlType() else {
+                continue;
+            };
+            let Some(label) = control_type_label(ct.0) else {
+                continue;
+            };
+            if label != control_type {
+                continue;
+            }
+            let name = el
+                .CurrentName()
+                .map(|b| b.to_string().trim().to_string())
+                .unwrap_or_default();
+            if name != target_name {
+                continue;
+            }
+            if let Ok(pat) = el.GetCurrentPattern(UIA_InvokePatternId) {
+                if let Ok(inv) = pat.cast::<IUIAutomationInvokePattern>() {
+                    inv.Invoke().map_err(|e| format!("Invoke failed: {e}"))?;
+                    return Ok(format!("Invoked {control_type} '{target_name}' via UIA InvokePattern"));
+                }
+            }
+            return Err(format!("Control '{target_name}' does not expose UIA InvokePattern."));
+        }
+        Err(format!("Could not find {control_type} '{target_name}' via UIA."))
+    })
+}
+
+/// Sets text on a named Edit/Document control via UIA ValuePattern when supported.
+#[allow(dead_code)]
+pub fn set_value_by_name(hwnd: isize, target_name: String, value: String) -> Result<(), String> {
+    with_uia(move |uia| unsafe {
+        let root = uia
+            .ElementFromHandle(HWND(hwnd as *mut _))
+            .map_err(|e| format!("ElementFromHandle failed: {e}"))?;
+        let condition = uia
+            .CreateTrueCondition()
+            .map_err(|e| format!("CreateTrueCondition failed: {e}"))?;
+        let arr = root
+            .FindAll(TreeScope_Descendants, &condition)
+            .map_err(|e| format!("FindAll failed: {e}"))?;
+        let total = arr.Length().unwrap_or(0).min(800) as usize;
+
+        for i in 0..total {
+            let Ok(el) = arr.GetElement(i as i32) else {
+                continue;
+            };
+            let name = el
+                .CurrentName()
+                .map(|b| b.to_string().trim().to_string())
+                .unwrap_or_default();
+            if name != target_name {
+                continue;
+            }
+            if let Ok(pat) = el.GetCurrentPattern(UIA_ValuePatternId) {
+                if let Ok(vp) = pat.cast::<IUIAutomationValuePattern>() {
+                    vp.SetValue(&BSTR::from(value.as_str()))
+                        .map_err(|e| format!("ValuePattern.SetValue failed: {e}"))?;
+                    return Ok(());
+                }
+            }
+        }
+        Err(format!("Could not set value on '{target_name}' via UIA."))
+    })
+}
