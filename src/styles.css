@@ -35,64 +35,93 @@ body,
   height: 100%;
   display: flex;
   flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
   gap: 8px;
-  padding: 4px;
+  padding: 6px;
   background: transparent;
 }
 
-/* Compact floating SkyPilot logo orb */
-.orb-btn {
-  width: 50px;
-  height: 50px;
+/* Morphing pill: collapses to a 52px center orb, expands symmetrically left & right */
+.morph-pill {
+  position: relative;
+  height: 54px;
+  width: 54px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
   border-radius: 999px;
-  border: 1px solid var(--pill-border);
   background: var(--pill-bg);
+  border: 1px solid var(--pill-border);
   backdrop-filter: blur(28px) saturate(160%);
   -webkit-backdrop-filter: blur(28px) saturate(160%);
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9);
-  display: grid;
-  place-items: center;
-  cursor: pointer;
-  color: #111827;
-  transition: transform 0.14s ease, border-color 0.14s ease;
-}
-
-.orb-btn:hover {
-  transform: scale(1.05);
-}
-
-.orb-btn.active {
-  border-color: rgba(16, 185, 129, 0.55);
-}
-
-.orb-btn.paused {
-  border-color: rgba(217, 119, 6, 0.55);
-}
-
-.orb-btn.stopped {
-  border-color: rgba(239, 68, 68, 0.55);
-}
-
-/* Skydive-clean floating pill */
-.pill-bar {
-  width: 100%;
-  height: 54px;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 0 7px 0 20px;
-  border-radius: 999px;
-  background: var(--pill-bg);
-  border: 1px solid var(--pill-border);
-  backdrop-filter: blur(28px) saturate(160%);
-  -webkit-backdrop-filter: blur(28px) saturate(160%);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.85);
+  overflow: hidden;
   user-select: none;
+  cursor: pointer;
+  transition:
+    width 340ms cubic-bezier(0.22, 1, 0.36, 1),
+    padding 280ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 200ms ease;
+}
+
+.morph-pill.open {
+  width: 100%;
+  padding: 0 7px 0 20px;
+  justify-content: space-between;
+  gap: 10px;
   cursor: grab;
 }
 
-.pill-bar:active {
+.morph-pill.open:active {
   cursor: grabbing;
+}
+
+.morph-pill.active {
+  border-color: rgba(16, 185, 129, 0.55);
+}
+
+.morph-pill.paused {
+  border-color: rgba(217, 119, 6, 0.55);
+}
+
+.morph-pill.stopped {
+  border-color: rgba(239, 68, 68, 0.55);
+}
+
+.orb-logo {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  color: #111827;
+  opacity: 1;
+  transform: scale(1);
+  transition: opacity 180ms ease, transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+  pointer-events: none;
+}
+
+.morph-pill.open .orb-logo {
+  opacity: 0;
+  transform: scale(0.65);
+}
+
+.pill-content {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
+  transform: scale(0.94);
+  pointer-events: none;
+  transition: opacity 180ms ease 60ms, transform 260ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.morph-pill.open .pill-content {
+  opacity: 1;
+  transform: scale(1);
+  pointer-events: auto;
 }
 
 .pill-input {
@@ -192,6 +221,7 @@ body,
 
 /* Optional clean settings/tools panel (right-click pill or Ctrl+,) */
 .panel {
+  width: 100%;
   flex: 1;
   min-height: 0;
   display: flex;

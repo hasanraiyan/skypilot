@@ -45,15 +45,11 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [hotkeyLabel, setHotkeyLabel] = useState("Ctrl+Shift+Space");
 
-  const resizeForMode = useCallback(async (mode: "orb" | "pill" | "panel") => {
+  const resizeForMode = useCallback(async (mode: "pill" | "panel") => {
     try {
       const win = getCurrentWindow();
       const size =
-        mode === "panel"
-          ? new LogicalSize(440, 480)
-          : mode === "pill"
-            ? new LogicalSize(440, 64)
-            : new LogicalSize(60, 60);
+        mode === "panel" ? new LogicalSize(448, 488) : new LogicalSize(448, 68);
       await win.setSize(size);
     } catch {
       // Ignore if window resize unavailable
@@ -69,11 +65,8 @@ export default function App() {
 
   const expandToPill = useCallback(() => {
     clearCollapseTimer();
-    if (collapsed) {
-      setCollapsed(false);
-      if (!expanded) resizeForMode("pill");
-    }
-  }, [clearCollapseTimer, collapsed, expanded, resizeForMode]);
+    setCollapsed(false);
+  }, [clearCollapseTimer]);
 
   const scheduleCollapse = useCallback(() => {
     clearCollapseTimer();
@@ -82,9 +75,8 @@ export default function App() {
     }
     collapseTimer.current = window.setTimeout(() => {
       setCollapsed(true);
-      resizeForMode("orb");
-    }, 900);
-  }, [clearCollapseTimer, expanded, isFocused, prompt, state.status, resizeForMode]);
+    }, 650);
+  }, [clearCollapseTimer, expanded, isFocused, prompt, state.status]);
 
   const toggleExpanded = useCallback(
     async (force?: boolean) => {
@@ -97,10 +89,10 @@ export default function App() {
         invoke<WindowInfo[]>("list_windows").then(setWindows).catch(() => {});
         invoke<WindowInfo | null>("get_active_window").then(setActiveWin).catch(() => {});
       } else {
-        await resizeForMode(collapsed ? "orb" : "pill");
+        await resizeForMode("pill");
       }
     },
-    [clearCollapseTimer, expanded, collapsed, resizeForMode],
+    [clearCollapseTimer, expanded, resizeForMode],
   );
 
   const refreshWindows = useCallback(async () => {
@@ -119,7 +111,7 @@ export default function App() {
   useEffect(() => {
     invoke<StateSnapshot>("get_state").then(setState).catch(() => {});
     invoke<boolean>("has_gemini_api_key").then(setHasKey).catch(() => {});
-    resizeForMode("orb");
+    resizeForMode("pill");
 
     const unlistenPromise = listen<StateSnapshot>("skypilot://state", (ev) => {
       setState(ev.payload);
@@ -281,44 +273,31 @@ export default function App() {
       second: "2-digit",
     });
 
+  const isOpen = !collapsed || expanded;
+
   return (
-    <div
-      className="root"
-      onMouseEnter={expandToPill}
-      onMouseLeave={scheduleCollapse}
-    >
-      {collapsed && !expanded ? (
-        <button
-          type="button"
-          className={`orb-btn ${state.status}`}
-          title={`SkyPilot (${state.status}) — hover or click to open`}
-          onClick={expandToPill}
-          onContextMenu={(e) => {
-            e.preventDefault();
-            toggleExpanded(true);
-          }}
-          data-tauri-drag-region
-        >
-          <svg
-            width="22"
-            height="22"
-            viewBox="0 0 24 24"
-            fill="currentColor"
-            style={{ pointerEvents: "none" }}
-          >
+    <div className="root">
+      <form
+        className={`morph-pill ${isOpen ? "open" : ""} ${state.status}`}
+        onMouseEnter={expandToPill}
+        onMouseLeave={scheduleCollapse}
+        onClick={() => {
+          if (!isOpen) expandToPill();
+        }}
+        onSubmit={handleActionClick}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          toggleExpanded();
+        }}
+        data-tauri-drag-region
+      >
+        <div className="orb-logo">
+          <svg width="21" height="21" viewBox="0 0 24 24" fill="currentColor">
             <path d="M21.4 2.6a1 1 0 0 0-1-.22L3.2 8.75a1 1 0 0 0-.04 1.87l7.17 2.87 2.87 7.17a1 1 0 0 0 1.87-.04l6.37-17.2a1 1 0 0 0-.04-.82Z" />
           </svg>
-        </button>
-      ) : (
-        <form
-          className="pill-bar"
-          onSubmit={handleActionClick}
-          onContextMenu={(e) => {
-            e.preventDefault();
-            toggleExpanded();
-          }}
-          data-tauri-drag-region
-        >
+        </div>
+
+        <div className="pill-content" data-tauri-drag-region>
           <input
             className="pill-input"
             type="text"
@@ -337,7 +316,10 @@ export default function App() {
           <div
             className={`dots ${state.status}`}
             title={`Right-click or Ctrl+, for settings · ${hotkeyLabel} to hide`}
-            onClick={() => toggleExpanded()}
+            onClick={(e) => {
+              e.stopPropagation();
+              toggleExpanded();
+            }}
             style={{ cursor: "pointer" }}
           >
             <span />
@@ -359,8 +341,8 @@ export default function App() {
               </svg>
             )}
           </button>
-        </form>
-      )}
+        </div>
+      </form>
 
       {expanded && (
         <div className="panel">
