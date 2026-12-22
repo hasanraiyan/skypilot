@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 const PRIMARY_MODEL: &str = "gemini-4-hydrogen";
 const FALLBACK_MODEL: &str = "gemini-4-helium";
 const TERTIARY_MODEL: &str = "gemini-2.5-flash";
+const QUATERNARY_MODEL: &str = "gemini-3.5-flash-lite";
 const DEFAULT_MAX_STEPS: usize = 12;
 
 fn system_prompt() -> &'static str {
@@ -200,7 +201,7 @@ pub async fn run_computer_task(
         let t0 = Instant::now();
         let mut chosen: Option<Value> = None;
         let mut errors: Vec<String> = Vec::new();
-        for model in [PRIMARY_MODEL, FALLBACK_MODEL, TERTIARY_MODEL] {
+        for model in [PRIMARY_MODEL, FALLBACK_MODEL, TERTIARY_MODEL, QUATERNARY_MODEL] {
             if !shared.is_active() {
                 shared.log("stop", "ComputerAgent cancelled (stop/Esc×2)");
                 recorder.record_event("cu.cancelled", json!({ "step": step }));
