@@ -13,6 +13,7 @@ pub struct AudioPlayer {
 }
 
 unsafe impl Send for AudioPlayer {}
+unsafe impl Sync for AudioPlayer {}
 
 impl AudioPlayer {
     pub fn new() -> Result<Self, String> {
