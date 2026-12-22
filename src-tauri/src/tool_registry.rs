@@ -116,13 +116,13 @@ pub fn all_tools() -> Vec<ToolEntry> {
             declaration: || {
                 json!({
                     "name": "draw_on_screen",
-                    "description": "HeyClicky-style live SVG overlay: draws temporary non-blocking highlights, arrows, boxes, circles, and callout labels directly on top of the user's screen (normalized 0-1000 coords) to visually point at or explain something without clicking. Set clear=true to wipe existing drawings.",
+                    "description": "HeyClicky-style live SVG overlay: draws real SVG illustrations, diagrams, arrows, paths, polygons, circles, boxes, and labels directly on top of the user's screen (normalized 0-1000 coords, viewBox='0 0 1000 1000') without clicking. Use 'path', 'polygon', or 'svg' markup for drawings like rockets, icons, curves, or flowcharts — NOT plain labeled boxes! Set clear=true to wipe existing drawings.",
                     "parameters": {
                         "type": "OBJECT",
                         "properties": {
                             "shapes": {
                                 "type": "ARRAY",
-                                "description": "Array of shapes: {type:'circle'|'box'|'arrow'|'line'|'text', x, y, r?, w?, h?, x1?, y1?, x2?, y2?, color?:'blue'|'red'|'green'|'amber', label?, text?}",
+                                "description": "Array of shapes: {type:'circle'|'box'|'arrow'|'line'|'text'|'path'|'polygon'|'polyline'|'svg', x?, y?, r?, w?, h?, x1?, y1?, x2?, y2?, d?, points?, markup?, fill?, strokeWidth?, color?:'blue'|'red'|'green'|'amber'|'#hex', label?, text?}",
                                 "items": { "type": "OBJECT" }
                             },
                             "durationMs": { "type": "INTEGER", "description": "Optional auto-fade duration in ms (1500-25000, default 6500)." },

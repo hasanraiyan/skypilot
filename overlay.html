@@ -294,11 +294,67 @@
             addLabelPill(x1, y1 - 10, s.label, color, dur);
           } else if (kind === "text") {
             addLabelPill(Number(s.x ?? 500), Number(s.y ?? 500), s.text || s.label, color, dur);
+          } else if (kind === "path" && s.d) {
+            const el = document.createElementNS("http://www.w3.org/2000/svg", "path");
+            el.setAttribute("class", "ann-shape");
+            el.setAttribute("d", String(s.d));
+            el.setAttribute("stroke", color);
+            el.setAttribute("stroke-width", String(s.strokeWidth ?? 3.5));
+            if (s.fill) el.setAttribute("fill", String(s.fill));
+            g.appendChild(el);
+            if (s.label) addLabelPill(Number(s.x ?? 500), Number(s.y ?? 500), s.label, color, dur);
+          } else if ((kind === "polygon" || kind === "polyline") && s.points) {
+            const el = document.createElementNS("http://www.w3.org/2000/svg", kind);
+            el.setAttribute("class", "ann-shape");
+            el.setAttribute("points", String(s.points));
+            el.setAttribute("stroke", color);
+            el.setAttribute("stroke-width", String(s.strokeWidth ?? 3.5));
+            if (s.fill) el.setAttribute("fill", String(s.fill));
+            g.appendChild(el);
+            if (s.label) addLabelPill(Number(s.x ?? 500), Number(s.y ?? 500), s.label, color, dur);
+          } else if (kind === "svg" && s.markup) {
+            appendSafeSvg(g, String(s.markup));
+            if (s.label) addLabelPill(Number(s.x ?? 500), Number(s.y ?? 500), s.label, color, dur);
           }
         }
 
         annSvgLayer.appendChild(g);
         setTimeout(() => g.remove(), dur + 120);
+      }
+
+      const SAFE_SVG_TAGS = new Set([
+        "g", "path", "circle", "ellipse", "rect", "line", "polyline", "polygon",
+        "text", "tspan", "defs", "lineargradient", "radialgradient", "stop"
+      ]);
+      function appendSafeSvg(parent, markup) {
+        const wrapped = `<svg xmlns="http://www.w3.org/2000/svg">${markup}</svg>`;
+        const doc = new DOMParser().parseFromString(wrapped, "image/svg+xml");
+        if (doc.querySelector("parsererror")) return;
+        const copyNode = (node) => {
+          if (node.nodeType === Node.TEXT_NODE) {
+            return document.createTextNode(node.textContent || "");
+          }
+          if (node.nodeType !== Node.ELEMENT_NODE) return null;
+          const tag = node.tagName.toLowerCase();
+          if (!SAFE_SVG_TAGS.has(tag)) return null;
+          const clean = document.createElementNS("http://www.w3.org/2000/svg", tag);
+          for (const attr of node.attributes) {
+            const name = attr.name.toLowerCase();
+            if (name.startsWith("on") || name === "href" || name === "xlink:href") continue;
+            if (String(attr.value).toLowerCase().includes("javascript:")) continue;
+            clean.setAttribute(attr.name, attr.value);
+          }
+          for (const child of node.childNodes) {
+            const c = copyNode(child);
+            if (c) clean.appendChild(c);
+          }
+          return clean;
+        };
+        const root = doc.documentElement;
+        for (const child of root.childNodes) {
+          const c = copyNode(child);
+          if (c) parent.appendChild(c);
+        }
       }
 
       function spawnClick(nx, ny, clicks, label) {

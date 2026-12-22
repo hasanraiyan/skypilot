@@ -1315,6 +1315,7 @@ async fn run_persistent_loop(
                                 let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
                                 if clear {
                                     shared.emit_fx(json!({ "type": "clear_annotations" }));
+                                    recorder.record_event("fx.clear", json!({}));
                                     (json!({ "ok": true, "cleared": true }), None)
                                 } else {
                                     let shapes = args.get("shapes").cloned().unwrap_or_else(|| json!([]));
@@ -1329,6 +1330,28 @@ async fn run_persistent_loop(
                                         "shapes": shapes,
                                         "durationMs": duration_ms,
                                     }));
+                                    recorder.record_event(
+                                        "fx.draw",
+                                        json!({ "count": count, "durationMs": duration_ms, "shapes": shapes }),
+                                    );
+                                    // Save a self-contained HTML preview (background screenshot + drawn SVG) in the session folder for debugging!
+                                    if let (Some(dir), Some(stream)) = (recorder.dir_display(), live_stream.as_ref()) {
+                                        if let Some(frame) = stream.latest() {
+                                            let preview_path = std::path::Path::new(&dir)
+                                                .join("frames")
+                                                .join(format!("draw_{}.html", telemetry::now_ms()));
+                                            let html = format!(
+                                                "<!doctype html><html><body style='margin:0;background:#000'>\
+                                                 <div style='position:relative;width:100vw;height:100vh'>\
+                                                 <img src='data:image/jpeg;base64,{}' style='width:100%;height:100%;object-fit:fill'/>\
+                                                 <pre style='position:fixed;bottom:8px;left:8px;background:rgba(0,0,0,.78);color:#e2e8f0;padding:8px 12px;border-radius:8px;font:12px monospace;max-width:95vw;overflow:auto'>{}</pre>\
+                                                 </div></body></html>",
+                                                frame.jpeg_b64,
+                                                shapes.to_string().replace('<', "&lt;").replace('>', "&gt;")
+                                            );
+                                            let _ = std::fs::write(preview_path, html);
+                                        }
+                                    }
                                     (json!({ "ok": true, "drawn": count, "durationMs": duration_ms }), None)
                                 }
                             } else if name == "cancel_task" {
