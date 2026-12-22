@@ -1,6 +1,6 @@
 use crate::{
-    audio, capture, credentials, input, loop_guard, overlay, policy, session_recorder, state,
-    telemetry, tool_registry, uia, vision_policy, windows_api,
+    audio, capture, credentials, input, loop_guard, overlay, policy, privacy, session_recorder,
+    state, telemetry, tool_registry, uia, vision_policy, windows_api,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -890,18 +890,25 @@ async fn run_persistent_loop(
                                             ),
                                         );
                                     }
+                                    let (sw, sh) = input::primary_screen_size();
+                                    let safe_b64 = if let Some(pw) = privacy::focused_password_rect() {
+                                        shared.log("info", "Privacy mask redacted focused password field");
+                                        privacy::mask_regions_jpeg_b64(&frame.jpeg_b64, sw, sh, &[pw])
+                                    } else {
+                                        frame.jpeg_b64.clone()
+                                    };
                                     let frame_msg = json!({
                                         "realtimeInput": {
                                             "mediaChunks": [{
                                                 "mimeType": "image/jpeg",
-                                                "data": frame.jpeg_b64
+                                                "data": safe_b64
                                             }]
                                         }
                                     });
                                     recorder.record_frame(
                                         &format!("adaptive_{reason:?}"),
                                         "image/jpeg",
-                                        &frame.jpeg_b64,
+                                        &safe_b64,
                                         json!({
                                             "source": "adaptive_vision",
                                             "reason": format!("{reason:?}"),
@@ -1215,10 +1222,16 @@ async fn run_persistent_loop(
                                                 last_sent_frame_seq = frame.seq.max(last_sent_frame_seq);
                                                 last_sent_thumb = Some(frame.thumb);
                                                 shared.set_last_capture_ms(frame.encode_ms);
-                                                let final_b64 = if let Some(m) = marker {
+                                                let marked_b64 = if let Some(m) = marker {
                                                     overlay::annotate_jpeg_b64(&frame.jpeg_b64, frame.width, frame.height, m)
                                                 } else {
                                                     frame.jpeg_b64
+                                                };
+                                                let final_b64 = if let Some(pw) = privacy::focused_password_rect() {
+                                                    shared.log("info", "Privacy mask redacted focused password field");
+                                                    privacy::mask_regions_jpeg_b64(&marked_b64, frame.width, frame.height, &[pw])
+                                                } else {
+                                                    marked_b64
                                                 };
                                                 let frame_tag = if marker.is_some() {
                                                     format!("post_{name}_marked")

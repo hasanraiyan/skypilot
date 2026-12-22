@@ -6,6 +6,8 @@ mod input;
 mod loop_guard;
 mod overlay;
 mod policy;
+mod privacy;
+mod provider;
 mod safety;
 mod session_recorder;
 mod state;
