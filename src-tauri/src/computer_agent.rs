@@ -3,6 +3,7 @@ use crate::{
     windows_api,
 };
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -15,11 +16,14 @@ pub struct TaskProgress {
     pub result: Option<Value>,
 }
 
-const PRIMARY_MODEL: &str = "gemini-4-hydrogen";
-const FALLBACK_MODEL: &str = "gemini-4-helium";
-const TERTIARY_MODEL: &str = "gemini-2.5-flash";
-const QUATERNARY_MODEL: &str = "gemini-3.5-flash-lite";
-const DEFAULT_MAX_STEPS: usize = 12;
+const MODEL_CHAIN: &[&str] = &[
+    "gemini-2.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-4-hydrogen",
+    "gemini-4-helium",
+];
+const MODEL_COOLDOWN: Duration = Duration::from_secs(60);
+const DEFAULT_MAX_STEPS: usize = 20;
 
 fn system_prompt() -> &'static str {
     "You are SkyPilot's precision Windows desktop computer-use agent. \
@@ -29,7 +33,7 @@ fn system_prompt() -> &'static str {
      - {\"action\":\"click\",\"x\":int,\"y\":int,\"button\":\"left\"|\"right\",\"clicks\":1|2,\"reason\":str} \
      - {\"action\":\"drag\",\"x1\":int,\"y1\":int,\"x2\":int,\"y2\":int,\"reason\":str} \
      - {\"action\":\"scroll\",\"delta\":int,\"x\":int,\"y\":int,\"reason\":str}  (negative delta scrolls down) \
-     - {\"action\":\"type\",\"text\":str,\"reason\":str} \
+     - {\"action\":\"type\",\"text\":str,\"submit\":bool,\"reason\":str}  (set submit:true to press Enter right after typing a URL or search query) \
      - {\"action\":\"key\",\"key\":str,\"reason\":str}  (enter, escape, tab, space, backspace, up, down, left, right, n, playpause, ...) \
      - {\"action\":\"hotkey\",\"keys\":[str,...],\"reason\":str}  (e.g. [\"win\",\"down\"], [\"alt\",\"space\"], [\"ctrl\",\"l\"], [\"alt\",\"tab\"]) \
      - {\"action\":\"wait\",\"ms\":int,\"reason\":str} \
@@ -191,9 +195,10 @@ pub async fn run_computer_task(
         }
     };
 
-    let max_steps = max_steps_arg.unwrap_or(DEFAULT_MAX_STEPS).clamp(1, 20);
+    let max_steps = max_steps_arg.unwrap_or(DEFAULT_MAX_STEPS).clamp(1, 30);
     let mut history: Vec<String> = Vec::new();
     let mut prev_seq: u64 = 0;
+    let mut cooldowns: HashMap<&'static str, Instant> = HashMap::new();
 
     struct FxActiveGuard<'a>(&'a SharedState);
     impl<'a> Drop for FxActiveGuard<'a> {
@@ -205,7 +210,7 @@ pub async fn run_computer_task(
     let _fx_guard = FxActiveGuard(shared);
 
     shared.log("ok", format!("ComputerAgent start: {goal}"));
-    recorder.record_event("cu.start", json!({ "goal": goal, "maxSteps": max_steps, "model": PRIMARY_MODEL }));
+    recorder.record_event("cu.start", json!({ "goal": goal, "maxSteps": max_steps, "model": MODEL_CHAIN[0] }));
 
     for step in 1..=max_steps {
         if is_cancelled() {
@@ -246,9 +251,15 @@ pub async fn run_computer_task(
         );
 
         let t0 = Instant::now();
-        let mut chosen: Option<Value> = None;
+        let mut chosen: Option<(&'static str, Value)> = None;
         let mut errors: Vec<String> = Vec::new();
-        for model in [PRIMARY_MODEL, FALLBACK_MODEL, TERTIARY_MODEL, QUATERNARY_MODEL] {
+        let now = Instant::now();
+        for &model in MODEL_CHAIN {
+            if let Some(&until) = cooldowns.get(model) {
+                if now < until {
+                    continue;
+                }
+            }
             if is_cancelled() {
                 shared.log("stop", "ComputerAgent cancelled (stop/Esc×2/taskId)");
                 recorder.record_event("cu.cancelled", json!({ "step": step }));
@@ -268,25 +279,32 @@ pub async fn run_computer_task(
             .await
             {
                 Ok(a) => {
-                    chosen = Some(a);
+                    chosen = Some((model, a));
                     break;
                 }
                 Err(e) => {
-                    shared.log("warn", format!("ComputerAgent {model} failed: {}", e.chars().take(120).collect::<String>()));
+                    if e.contains("429") || e.contains("503") || e.contains("timed out") || e.contains("request failed") {
+                        cooldowns.insert(model, Instant::now() + MODEL_COOLDOWN);
+                    }
+                    shared.log("warn", format!("ComputerAgent {model} failed (60s cooldown): {}", e.chars().take(120).collect::<String>()));
                     errors.push(e);
                 }
             }
         }
-        let Some(action) = chosen else {
+        let Some((used_model, action)) = chosen else {
+            // Clear cooldowns on full exhaustion so a later step can retry freshly.
+            cooldowns.clear();
             recorder.record_event("cu.error", json!({ "step": step, "errors": errors }));
-            return json!({ "ok": false, "error": errors.join(" | "), "steps": step - 1 });
+            let res = json!({ "ok": false, "error": errors.join(" | "), "steps": step - 1 });
+            set_prog("failed", step - 1, "all models failed".to_string(), Some(res.clone()));
+            return res;
         };
         let latency_ms = t0.elapsed().as_millis();
         let kind = action.get("action").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
         let reason = action.get("reason").and_then(|v| v.as_str()).unwrap_or("");
         set_prog("running", step, format!("{kind}: {reason}"), None);
-        shared.log("info", format!("CU[{step}] ({latency_ms}ms) → {kind} {action}"));
-        recorder.record_event("cu.action", json!({ "step": step, "latencyMs": latency_ms, "action": action }));
+        shared.log("info", format!("CU[{step}] [{used_model}] ({latency_ms}ms) → {kind} {action}"));
+        recorder.record_event("cu.action", json!({ "step": step, "model": used_model, "latencyMs": latency_ms, "action": action }));
 
         match kind.as_str() {
             "done" => {
@@ -367,11 +385,21 @@ pub async fn run_computer_task(
             }
             "type" => {
                 let text = action.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                let submit = action.get("submit").and_then(|v| v.as_bool()).unwrap_or(false);
                 if let Err(e) = input::paste_text(shared, text) {
                     return json!({ "ok": false, "error": e, "steps": step });
                 }
-                history.push(format!("step {step}: type(\"{}\") — {reason}", text.chars().take(40).collect::<String>()));
-                tokio::time::sleep(Duration::from_millis(180)).await;
+                if submit {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    if let Err(e) = input::press_vk(shared, 0x0D) {
+                        return json!({ "ok": false, "error": e, "steps": step });
+                    }
+                    history.push(format!("step {step}: type(\"{}\", submit=true) — {reason}", text.chars().take(40).collect::<String>()));
+                    tokio::time::sleep(Duration::from_millis(520)).await;
+                } else {
+                    history.push(format!("step {step}: type(\"{}\") — {reason}", text.chars().take(40).collect::<String>()));
+                    tokio::time::sleep(Duration::from_millis(180)).await;
+                }
             }
             "key" => {
                 let key = action.get("key").and_then(|v| v.as_str()).unwrap_or("");
