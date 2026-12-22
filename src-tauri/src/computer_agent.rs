@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 const PRIMARY_MODEL: &str = "gemini-4-hydrogen";
 const FALLBACK_MODEL: &str = "gemini-4-helium";
-const TERTIARY_MODEL: &str = "gemini-4-carbon";
+const TERTIARY_MODEL: &str = "gemini-2.5-flash";
 const DEFAULT_MAX_STEPS: usize = 12;
 
 fn system_prompt() -> &'static str {
@@ -84,6 +84,13 @@ async fn call_grounder_model(
     let user_text = format!(
         "GOAL: {goal}\nOPEN_WINDOWS: {windows_info}\nRECENT_STEPS:\n{hist_text}\nPick the single best next action JSON."
     );
+    let mut gen_cfg = json!({
+        "responseMimeType": "application/json",
+        "temperature": 0.1
+    });
+    if model.starts_with("gemini-4-") {
+        gen_cfg["thinkingConfig"] = json!({ "thinkingLevel": "low" });
+    }
     let body = json!({
         "systemInstruction": { "parts": [{ "text": system_prompt() }] },
         "contents": [{
@@ -93,11 +100,7 @@ async fn call_grounder_model(
                 { "inline_data": { "mime_type": "image/jpeg", "data": jpeg_b64 } }
             ]
         }],
-        "generationConfig": {
-            "thinkingConfig": { "thinkingLevel": "low" },
-            "responseMimeType": "application/json",
-            "temperature": 0.1
-        }
+        "generationConfig": gen_cfg
     });
 
     let resp = client
@@ -144,7 +147,7 @@ pub async fn run_computer_task(
         return json!({ "ok": false, "error": "Gemini API key missing in Credential Manager." });
     };
     let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
+        .timeout(Duration::from_secs(18))
         .build()
     {
         Ok(c) => c,
