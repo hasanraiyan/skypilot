@@ -202,6 +202,18 @@ fn tool_declarations() -> Value {
                 }
             },
             {
+                "name": "set_window_state",
+                "description": "Natively minimizes, maximizes, or restores ANY window in 1 ms by hwnd (always prefer this over Alt+Space hotkeys!).",
+                "parameters": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "hwnd": { "type": "INTEGER" },
+                        "action": { "type": "STRING", "description": "One of: minimize, maximize, restore." }
+                    },
+                    "required": ["hwnd", "action"]
+                }
+            },
+            {
                 "name": "launch_app",
                 "description": "Launches an allowlisted app (notepad.exe, calc.exe, mspaint.exe, explorer.exe, code.exe), waits for its window, focuses it, and returns hwnd+title.",
                 "parameters": {
@@ -409,6 +421,7 @@ fn post_action_settle_ms(name: &str, args: &Value) -> Option<u64> {
         "invoke_element" => Some(220),
         "scroll" => Some(160),
         "focus_window" => Some(120),
+        "set_window_state" => Some(180),
         "launch_app" => Some(180),
         "open_url" => Some(750),
         "hotkey" => Some(200),
@@ -482,6 +495,17 @@ fn execute_tool(
                 Ok(_) => {
                     state.log("ok", format!("Agent focused window 0x{hwnd:x}"));
                     (json!({ "ok": true, "active": active_window_summary() }), None)
+                }
+                Err(e) => (json!({ "ok": false, "error": e }), None),
+            }
+        }
+        "set_window_state" => {
+            let hwnd = args.get("hwnd").and_then(|v| v.as_i64()).unwrap_or(0) as isize;
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("minimize");
+            match windows_api::set_window_state(hwnd, action) {
+                Ok(_) => {
+                    state.log("ok", format!("Agent {action}d window 0x{hwnd:x}"));
+                    (json!({ "ok": true, "hwnd": hwnd, "action": action, "active": active_window_summary() }), None)
                 }
                 Err(e) => (json!({ "ok": false, "error": e }), None),
             }

@@ -67,10 +67,9 @@ pub fn classify_tool(name: &str, args: &serde_json::Value) -> ActionRisk {
     match name {
         "list_windows" | "get_active_window" | "capture_screen" | "inspect_uia"
         | "read_window_text" | "wait_ms" | "clipboard_read" => ActionRisk::ReadOnly,
-        "focus_window" | "move_mouse" | "click_at" | "click_id" | "drag_mouse" | "scroll"
-        | "type_text" | "press_key" | "hotkey" | "invoke_element" | "clipboard_write" => {
-            ActionRisk::Input
-        }
+        "focus_window" | "set_window_state" | "move_mouse" | "click_at" | "click_id"
+        | "drag_mouse" | "scroll" | "type_text" | "press_key" | "hotkey" | "invoke_element"
+        | "clipboard_write" => ActionRisk::Input,
         "launch_app" => {
             let app = args
                 .get("name")
