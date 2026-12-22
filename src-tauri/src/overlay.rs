@@ -65,6 +65,72 @@ pub fn annotate_jpeg_b64(b64: &str, screen_w: u32, screen_h: u32, marker: Action
     }
 }
 
+/// Draws a very faint 0-1000 coordinate grid + crisp edge ticks onto the IN-MEMORY
+/// JPEG copy sent to Gemini Live so non-native computer-use models can read exact
+/// normalized (x, y) coordinates instead of guessing blindly.
+pub fn draw_coord_grid_jpeg_b64(b64: &str) -> String {
+    let Ok(bytes) = B64.decode(b64) else {
+        return b64.to_string();
+    };
+    let Ok(dyn_img) = image::load_from_memory(&bytes) else {
+        return b64.to_string();
+    };
+    let mut img = dyn_img.to_rgba8();
+    let (w, h) = img.dimensions();
+    if w < 100 || h < 100 {
+        return b64.to_string();
+    }
+
+    // Subtle translucent grid lines every 100 normalized units (0..1000).
+    for step in 1..10u32 {
+        let gx = ((w as f32) * (step as f32 / 10.0)).round() as i32;
+        let gy = ((h as f32) * (step as f32 / 10.0)).round() as i32;
+        let is_mid = step == 5;
+        let alpha = if is_mid { 0.22 } else { 0.13 };
+
+        for y in 0..h as i32 {
+            blend_px(&mut img, gx, y, [0, 140, 255], alpha);
+        }
+        for x in 0..w as i32 {
+            blend_px(&mut img, x, gy, [0, 140, 255], alpha);
+        }
+
+        // Small high-contrast tick notches on top/left edges for easy counting.
+        let tick = if is_mid { 10 } else { 6 };
+        for t in 0..tick {
+            blend_px(&mut img, gx, t, [255, 60, 60], 0.85);
+            blend_px(&mut img, gx + 1, t, [255, 255, 255], 0.65);
+            blend_px(&mut img, t, gy, [255, 60, 60], 0.85);
+            blend_px(&mut img, t, gy + 1, [255, 255, 255], 0.65);
+        }
+    }
+
+    let rgb = image::DynamicImage::ImageRgba8(img).to_rgb8();
+    let mut out = Vec::with_capacity(bytes.len() + 2048);
+    let mut enc = JpegEncoder::new_with_quality(&mut out, 74);
+    if enc
+        .encode(rgb.as_raw(), rgb.width(), rgb.height(), image::ExtendedColorType::Rgb8)
+        .is_ok()
+    {
+        B64.encode(&out)
+    } else {
+        b64.to_string()
+    }
+}
+
+fn blend_px(img: &mut image::RgbaImage, x: i32, y: i32, rgb: [u8; 3], alpha: f32) {
+    let w = img.width() as i32;
+    let h = img.height() as i32;
+    if x < 0 || y < 0 || x >= w || y >= h {
+        return;
+    }
+    let p = img.get_pixel_mut(x as u32, y as u32);
+    let inv = 1.0 - alpha;
+    p[0] = (p[0] as f32 * inv + rgb[0] as f32 * alpha).round() as u8;
+    p[1] = (p[1] as f32 * inv + rgb[1] as f32 * alpha).round() as u8;
+    p[2] = (p[2] as f32 * inv + rgb[2] as f32 * alpha).round() as u8;
+}
+
 fn draw_click_target(img: &mut image::RgbaImage, cx: i32, cy: i32, red: Rgba<u8>, white: Rgba<u8>) {
     // High-contrast outer white ring + red ring + crosshair arms
     draw_ring(img, cx, cy, 14, 2, white);

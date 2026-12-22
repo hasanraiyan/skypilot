@@ -345,7 +345,7 @@ pub fn vk_from_name(key: &str) -> Option<u16> {
         "ctrl" | "control" => Some(0x11),
         "shift" => Some(0x10),
         "alt" => Some(0x12),
-        "win" | "meta" | "super" => Some(0x5B),
+        "win" | "windows" | "lwin" | "winleft" | "meta" | "super" => Some(0x5B),
         "f1" => Some(0x70),
         "f2" => Some(0x71),
         "f3" => Some(0x72),

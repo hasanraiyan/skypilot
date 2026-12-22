@@ -899,7 +899,11 @@ async fn run_persistent_loop(
                     if wants && !speaking {
                         stream.request_immediate();
                         if let Some(frame) = stream.latest() {
-                            if frame.seq > last_sent_frame_seq {
+                            let same_visual = last_sent_thumb
+                                .as_ref()
+                                .map(|prev| vision_policy::thumbnail_diff(prev, &frame.thumb) < 0.5)
+                                .unwrap_or(false);
+                            if frame.seq > last_sent_frame_seq && !same_visual {
                                 if let Some(reason) = vision.should_send(now, speaking, &frame.thumb) {
                                     last_sent_frame_seq = frame.seq;
                                     last_sent_thumb = Some(frame.thumb);
@@ -925,18 +929,19 @@ async fn run_persistent_loop(
                                     } else {
                                         frame.jpeg_b64.clone()
                                     };
+                                    let gridded_b64 = overlay::draw_coord_grid_jpeg_b64(&safe_b64);
                                     let frame_msg = json!({
                                         "realtimeInput": {
                                             "mediaChunks": [{
                                                 "mimeType": "image/jpeg",
-                                                "data": safe_b64
+                                                "data": gridded_b64
                                             }]
                                         }
                                     });
                                     recorder.record_frame(
                                         &format!("adaptive_{reason:?}"),
                                         "image/jpeg",
-                                        &safe_b64,
+                                        &gridded_b64,
                                         json!({
                                             "source": "adaptive_vision",
                                             "reason": format!("{reason:?}"),
@@ -1250,10 +1255,11 @@ async fn run_persistent_loop(
                                                 last_sent_frame_seq = frame.seq.max(last_sent_frame_seq);
                                                 last_sent_thumb = Some(frame.thumb);
                                                 shared.set_last_capture_ms(frame.encode_ms);
+                                                let gridded = overlay::draw_coord_grid_jpeg_b64(&frame.jpeg_b64);
                                                 let marked_b64 = if let Some(m) = marker {
-                                                    overlay::annotate_jpeg_b64(&frame.jpeg_b64, frame.width, frame.height, m)
+                                                    overlay::annotate_jpeg_b64(&gridded, frame.width, frame.height, m)
                                                 } else {
-                                                    frame.jpeg_b64
+                                                    gridded
                                                 };
                                                 let final_b64 = if let Some(pw) = privacy::focused_password_rect() {
                                                     shared.log("info", "Privacy mask redacted focused password field");
