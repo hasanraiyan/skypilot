@@ -15,9 +15,17 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_CONTROL, VK_RETURN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN,
+    GetCursorPos, GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
 };
+
+pub fn primary_screen_size() -> (u32, u32) {
+    unsafe {
+        let w = GetSystemMetrics(SM_CXSCREEN).max(1) as u32;
+        let h = GetSystemMetrics(SM_CYSCREEN).max(1) as u32;
+        (w, h)
+    }
+}
 
 const CF_UNICODETEXT: u32 = 13;
 

@@ -401,6 +401,23 @@ pub fn run() {
                 })
                 .build(app)?;
 
+            if let Some(main_win) = app.get_webview_window("main") {
+                if let Ok(hwnd) = main_win.hwnd() {
+                    use windows::Win32::Foundation::HWND;
+                    use windows::Win32::UI::WindowsAndMessaging::{
+                        SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+                    };
+                    let ok = unsafe {
+                        SetWindowDisplayAffinity(HWND(hwnd.0), WDA_EXCLUDEFROMCAPTURE).is_ok()
+                    };
+                    if ok {
+                        shared_for_setup.log("ok", "Pill excluded from screenshots (WDA_EXCLUDEFROMCAPTURE)");
+                    } else {
+                        shared_for_setup.log("warn", "Could not exclude pill from screenshots");
+                    }
+                }
+            }
+
             shared_for_setup.log("info", "SkyPilot ready (Medium Integrity / UIPI respected)");
             Ok(())
         })

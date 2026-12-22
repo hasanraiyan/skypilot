@@ -82,12 +82,12 @@ pub fn all_tools() -> Vec<ToolEntry> {
             declaration: || {
                 json!({
                     "name": "click_at",
-                    "description": "Glides smoothly to (x, y) and left-clicks.",
+                    "description": "Glides smoothly to normalized (x, y) on a 0-1000 grid (0,0 = top-left, 1000,1000 = bottom-right) and left-clicks.",
                     "parameters": {
                         "type": "OBJECT",
                         "properties": {
-                            "x": { "type": "INTEGER" },
-                            "y": { "type": "INTEGER" }
+                            "x": { "type": "INTEGER", "description": "Horizontal coordinate 0..1000." },
+                            "y": { "type": "INTEGER", "description": "Vertical coordinate 0..1000." }
                         },
                         "required": ["x", "y"]
                     }
@@ -100,14 +100,14 @@ pub fn all_tools() -> Vec<ToolEntry> {
             declaration: || {
                 json!({
                     "name": "drag_mouse",
-                    "description": "Smoothly drags with left button held from (x1, y1) to (x2, y2) for drawing, sliders, or selection.",
+                    "description": "Smoothly drags with left button held from (x1, y1) to (x2, y2) on a normalized 0-1000 grid for drawing, sliders, or selection.",
                     "parameters": {
                         "type": "OBJECT",
                         "properties": {
-                            "x1": { "type": "INTEGER" },
-                            "y1": { "type": "INTEGER" },
-                            "x2": { "type": "INTEGER" },
-                            "y2": { "type": "INTEGER" },
+                            "x1": { "type": "INTEGER", "description": "Start x 0..1000." },
+                            "y1": { "type": "INTEGER", "description": "Start y 0..1000." },
+                            "x2": { "type": "INTEGER", "description": "End x 0..1000." },
+                            "y2": { "type": "INTEGER", "description": "End y 0..1000." },
                             "durationMs": { "type": "INTEGER" }
                         },
                         "required": ["x1", "y1", "x2", "y2"]
@@ -121,13 +121,13 @@ pub fn all_tools() -> Vec<ToolEntry> {
             declaration: || {
                 json!({
                     "name": "scroll",
-                    "description": "Scrolls vertically by notches (negative=down, positive=up), optionally at (x, y).",
+                    "description": "Scrolls vertically by notches (negative=down, positive=up), optionally at normalized (x, y) 0..1000.",
                     "parameters": {
                         "type": "OBJECT",
                         "properties": {
                             "delta": { "type": "INTEGER" },
-                            "x": { "type": "INTEGER" },
-                            "y": { "type": "INTEGER" }
+                            "x": { "type": "INTEGER", "description": "Optional x 0..1000." },
+                            "y": { "type": "INTEGER", "description": "Optional y 0..1000." }
                         },
                         "required": ["delta"]
                     }
@@ -460,7 +460,10 @@ pub fn build_system_prompt() -> String {
     }
     if !is_enabled("launch_app") && !is_enabled("set_window_state") && !is_enabled("inspect_uia") {
         parts.push(
-            "You are in minimal vision mode: use capture_screen to see, click_at/drag_mouse/scroll for pointer actions, and type_text/press_key/hotkey (e.g. Win key, Alt+Tab, Ctrl+L) for keyboard & app control."
+            "You are in minimal vision mode: ALL pointer coordinates use a normalized 0-1000 grid (0,0 top-left, 1000,1000 bottom-right). \
+             Every action returns a fresh screenshot attached inside the tool response (clicks/drags are marked with a red crosshair). \
+             Execute ONE step at a time and inspect the returned screenshot + screenChanged before deciding the next step — never blindly batch actions. \
+             Never claim a task succeeded unless you visibly verified the result in the latest screenshot."
                 .to_string(),
         );
     }

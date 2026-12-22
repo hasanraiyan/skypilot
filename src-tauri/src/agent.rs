@@ -44,18 +44,40 @@ fn transcript_is_repeat(prev: &str, now: &str) -> bool {
     union > 0.0 && (inter / union) >= 0.55
 }
 
-fn extract_action_marker(name: &str, args: &Value) -> Option<overlay::ActionMarker> {
+fn norm_to_screen(nx: i64, ny: i64, screen_w: u32, screen_h: u32) -> (i32, i32) {
+    let cx = nx.clamp(0, 1000) as f64 / 1000.0;
+    let cy = ny.clamp(0, 1000) as f64 / 1000.0;
+    let px = (cx * screen_w.saturating_sub(1) as f64).round() as i32;
+    let py = (cy * screen_h.saturating_sub(1) as f64).round() as i32;
+    (px, py)
+}
+
+fn extract_action_marker(
+    name: &str,
+    args: &Value,
+    screen_w: u32,
+    screen_h: u32,
+) -> Option<overlay::ActionMarker> {
     match name {
         "click_at" => {
-            let x = args.get("x").and_then(|v| v.as_i64())? as i32;
-            let y = args.get("y").and_then(|v| v.as_i64())? as i32;
+            let nx = args.get("x").and_then(|v| v.as_i64())?;
+            let ny = args.get("y").and_then(|v| v.as_i64())?;
+            let (x, y) = norm_to_screen(nx, ny, screen_w, screen_h);
             Some(overlay::ActionMarker::Click { x, y })
         }
         "drag_mouse" => {
-            let x1 = args.get("x1").and_then(|v| v.as_i64())? as i32;
-            let y1 = args.get("y1").and_then(|v| v.as_i64())? as i32;
-            let x2 = args.get("x2").and_then(|v| v.as_i64())? as i32;
-            let y2 = args.get("y2").and_then(|v| v.as_i64())? as i32;
+            let (x1, y1) = norm_to_screen(
+                args.get("x1").and_then(|v| v.as_i64())?,
+                args.get("y1").and_then(|v| v.as_i64())?,
+                screen_w,
+                screen_h,
+            );
+            let (x2, y2) = norm_to_screen(
+                args.get("x2").and_then(|v| v.as_i64())?,
+                args.get("y2").and_then(|v| v.as_i64())?,
+                screen_w,
+                screen_h,
+            );
             Some(overlay::ActionMarker::Drag { x1, y1, x2, y2 })
         }
         _ => None,
@@ -524,31 +546,51 @@ fn execute_tool(
             }
         }
         "click_at" => {
-            let x = args.get("x").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-            let y = args.get("y").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let (sw, sh) = input::primary_screen_size();
+            let nx = args.get("x").and_then(|v| v.as_i64()).unwrap_or(500);
+            let ny = args.get("y").and_then(|v| v.as_i64()).unwrap_or(500);
+            let (x, y) = norm_to_screen(nx, ny, sw, sh);
             match input::click_at(state, x, y) {
-                Ok(_) => (json!({ "ok": true, "active": active_window_summary() }), None),
+                Ok(_) => (
+                    json!({
+                        "ok": true,
+                        "clickedNorm": [nx, ny],
+                        "clickedPx": [x, y],
+                        "active": active_window_summary()
+                    }),
+                    None,
+                ),
                 Err(e) => (json!({ "ok": false, "error": e }), None),
             }
         }
         "drag_mouse" => {
-            let x1 = args.get("x1").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-            let y1 = args.get("y1").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-            let x2 = args.get("x2").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-            let y2 = args.get("y2").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            let (sw, sh) = input::primary_screen_size();
+            let (x1, y1) = norm_to_screen(
+                args.get("x1").and_then(|v| v.as_i64()).unwrap_or(0),
+                args.get("y1").and_then(|v| v.as_i64()).unwrap_or(0),
+                sw,
+                sh,
+            );
+            let (x2, y2) = norm_to_screen(
+                args.get("x2").and_then(|v| v.as_i64()).unwrap_or(0),
+                args.get("y2").and_then(|v| v.as_i64()).unwrap_or(0),
+                sw,
+                sh,
+            );
             let dur = args.get("durationMs").and_then(|v| v.as_u64()).unwrap_or(260).clamp(80, 1200);
             match input::drag_mouse(state, x1, y1, x2, y2, dur) {
-                Ok(_) => (json!({ "ok": true }), None),
+                Ok(_) => (json!({ "ok": true, "fromPx": [x1, y1], "toPx": [x2, y2] }), None),
                 Err(e) => (json!({ "ok": false, "error": e }), None),
             }
         }
         "scroll" => {
+            let (sw, sh) = input::primary_screen_size();
             let delta = args.get("delta").and_then(|v| v.as_i64()).unwrap_or(-3) as i32;
             let pos = match (
                 args.get("x").and_then(|v| v.as_i64()),
                 args.get("y").and_then(|v| v.as_i64()),
             ) {
-                (Some(x), Some(y)) => Some((x as i32, y as i32)),
+                (Some(nx), Some(ny)) => Some(norm_to_screen(nx, ny, sw, sh)),
                 _ => None,
             };
             match input::scroll_wheel(state, delta, pos) {
@@ -1103,7 +1145,8 @@ async fn run_persistent_loop(
                             let name = call.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
                             let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
                             let settle_ms = post_action_settle_ms(&name, &args);
-                            let marker = extract_action_marker(&name, &args);
+                            let (sw, sh) = input::primary_screen_size();
+                            let marker = extract_action_marker(&name, &args, sw, sh);
                             let pre_seq = live_stream.as_ref().map(|s| s.current_seq()).unwrap_or(0);
                             if name == "capture_screen" && live_screen {
                                 vision.on_task_trigger(Instant::now());
