@@ -23,7 +23,6 @@ export default function App() {
   const [expanded, setExpanded] = useState(false);
   const [tab, setTab] = useState<DrawerTab>("live");
   const [prompt, setPrompt] = useState("");
-  const [statusNote, setStatusNote] = useState<string | null>(null);
   const [state, setState] = useState<StateSnapshot>({
     status: "idle",
     reason: null,
@@ -43,13 +42,12 @@ export default function App() {
   const [error, setError] = useState<string | null>(null);
   const [hotkeyLabel, setHotkeyLabel] = useState("Ctrl+Shift+Space");
 
-  const resizeForMode = useCallback(async (open: boolean, showHint: boolean) => {
+  const resizeForMode = useCallback(async (open: boolean) => {
     try {
       const win = getCurrentWindow();
-      const targetHeight = open ? 520 : showHint ? 96 : 70;
-      await win.setSize(new LogicalSize(520, targetHeight));
+      await win.setSize(new LogicalSize(440, open ? 480 : 64));
     } catch {
-      // Ignore if window resize is unsupported
+      // Ignore if window resize unavailable
     }
   }, []);
 
@@ -57,13 +55,13 @@ export default function App() {
     async (force?: boolean) => {
       const next = force ?? !expanded;
       setExpanded(next);
-      await resizeForMode(next, Boolean(statusNote || error));
+      await resizeForMode(next);
       if (next) {
         invoke<WindowInfo[]>("list_windows").then(setWindows).catch(() => {});
         invoke<WindowInfo | null>("get_active_window").then(setActiveWin).catch(() => {});
       }
     },
-    [expanded, statusNote, error, resizeForMode],
+    [expanded, resizeForMode],
   );
 
   const refreshWindows = useCallback(async () => {
@@ -82,14 +80,28 @@ export default function App() {
   useEffect(() => {
     invoke<StateSnapshot>("get_state").then(setState).catch(() => {});
     invoke<boolean>("has_gemini_api_key").then(setHasKey).catch(() => {});
-    resizeForMode(false, false);
+    resizeForMode(false);
 
     const unlistenPromise = listen<StateSnapshot>("skypilot://state", (ev) => {
       setState(ev.payload);
-      if (ev.payload.status === "paused" || ev.payload.status === "stopped") {
-        setStatusNote(ev.payload.reason);
-      }
     });
+
+    // Ctrl+, toggles settings/tools drawer cleanly (no extra buttons on the pill!)
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key === ",") {
+        e.preventDefault();
+        setExpanded((prev) => {
+          const next = !prev;
+          resizeForMode(next);
+          if (next) {
+            invoke<WindowInfo[]>("list_windows").then(setWindows).catch(() => {});
+            invoke<WindowInfo | null>("get_active_window").then(setActiveWin).catch(() => {});
+          }
+          return next;
+        });
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
 
     let cancelled = false;
     let boundHotkey: string | null = null;
@@ -118,7 +130,7 @@ export default function App() {
           setHotkeyLabel(candidate.label);
           return;
         } catch {
-          // Try fallback
+          // Try next fallback
         }
       }
       if (!cancelled) setHotkeyLabel("Tray icon");
@@ -126,33 +138,32 @@ export default function App() {
 
     return () => {
       cancelled = true;
+      window.removeEventListener("keydown", onKeyDown);
       unlistenPromise.then((fn) => fn());
       if (boundHotkey) unregister(boundHotkey).catch(() => {});
     };
   }, [resizeForMode]);
 
-  useEffect(() => {
-    if (!expanded) {
-      resizeForMode(false, Boolean(statusNote || error));
-    }
-  }, [expanded, statusNote, error, resizeForMode]);
-
-  const handlePromptSubmit = async (e: React.FormEvent) => {
+  const handleActionClick = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (state.status === "active") {
+      const next = await invoke<StateSnapshot>("stop_session");
+      setState(next);
+      return;
+    }
+
     const text = prompt.trim();
     if (!text) return;
     setError(null);
 
     if (!hasKey) {
-      setStatusNote("Add your Gemini API key in Settings (⚙) first");
       setTab("live");
       await toggleExpanded(true);
       return;
     }
 
-    // Until Phase 3 Live WebSocket is wired, give clear feedback
     setPrompt("");
-    setStatusNote(`Queued: "${text}" — Phase 3 Gemini Live wiring next`);
+    await invoke<StateSnapshot>("start_session").then(setState);
   };
 
   const handleCapture = async (hwnd: number | null) => {
@@ -192,7 +203,6 @@ export default function App() {
       const res = await invoke<SmokeTestResult>("run_notepad_smoke_test");
       setCapture(res.capture);
       setVerifyNote({ ok: res.verified, text: res.verificationNote });
-      setStatusNote(res.verified ? "✓ Notepad test verified" : res.verificationNote);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -206,7 +216,6 @@ export default function App() {
       await invoke("save_gemini_api_key", { apiKey: apiKeyInput });
       setApiKeyInput("");
       setHasKey(true);
-      setStatusNote("API key saved in Windows Credential Manager");
     } catch (e) {
       setError(String(e));
     }
@@ -217,7 +226,6 @@ export default function App() {
     try {
       await invoke("delete_gemini_api_key");
       setHasKey(false);
-      setStatusNote("API key removed");
     } catch (e) {
       setError(String(e));
     }
@@ -232,85 +240,79 @@ export default function App() {
     });
 
   return (
-    <div className="shell">
-      <form className="bar" onSubmit={handlePromptSubmit} data-tauri-drag-region>
-        <span
-          className={`orb ${state.status}`}
-          title={`SkyPilot (${state.status}) — drag to move`}
-          data-tauri-drag-region
-        />
+    <div className="root">
+      <form
+        className="pill-bar"
+        onSubmit={handleActionClick}
+        onContextMenu={(e) => {
+          e.preventDefault();
+          toggleExpanded();
+        }}
+        data-tauri-drag-region
+      >
         <input
-          className="prompt-input"
+          className="pill-input"
           type="text"
           autoFocus
-          placeholder="Ask SkyPilot to do anything…"
+          placeholder="Control computer"
           value={prompt}
           onChange={(e) => setPrompt(e.target.value)}
         />
-        <div className="bar-actions">
-          {state.status === "active" ? (
-            <button
-              type="button"
-              className="bar-btn stop"
-              title="Stop (Esc × 2)"
-              onClick={() => invoke<StateSnapshot>("stop_session").then(setState)}
-            >
-              Stop
-            </button>
-          ) : (
-            <button type="submit" className="bar-btn send" title="Run">
-              →
-            </button>
-          )}
-          <button
-            type="button"
-            className="bar-btn ghost"
-            title={expanded ? "Compact mode" : "Settings & debug tools"}
-            onClick={() => toggleExpanded()}
-          >
-            {expanded ? "▾" : "⚙"}
-          </button>
-          <button
-            type="button"
-            className="bar-btn ghost"
-            title={`Hide (${hotkeyLabel})`}
-            onClick={() => getCurrentWindow().hide()}
-          >
-            ✕
-          </button>
+        <div
+          className={`dots ${state.status}`}
+          title={`Right-click or Ctrl+, for settings · ${hotkeyLabel} to hide`}
+          onClick={() => toggleExpanded()}
+          style={{ cursor: "pointer" }}
+        >
+          <span />
+          <span />
+          <span />
+          <span />
         </div>
+        <button
+          type="submit"
+          className="action-btn"
+          title={state.status === "active" ? "Stop (Esc × 2)" : "Send"}
+        >
+          {state.status === "active" ? (
+            <span className="stop-square" />
+          ) : (
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.4" strokeLinecap="round" strokeLinejoin="round">
+              <path d="M5 12h14" />
+              <path d="m13 6 6 6-6 6" />
+            </svg>
+          )}
+        </button>
       </form>
 
-      {!expanded && (statusNote || error) && (
-        <div className="mini-status">
-          <span style={{ color: error ? "#fecaca" : undefined }}>{error || statusNote}</span>
-          <span style={{ opacity: 0.6 }}>{hotkeyLabel}</span>
-        </div>
-      )}
-
       {expanded && (
-        <div className="drawer">
-          <div className="tabs">
-            <button className={`tab ${tab === "live" ? "active" : ""}`} onClick={() => setTab("live")}>
-              Live
-            </button>
-            <button className={`tab ${tab === "tools" ? "active" : ""}`} onClick={() => setTab("tools")}>
-              Tools
-            </button>
-            <button
-              className={`tab ${tab === "windows" ? "active" : ""}`}
-              onClick={() => {
-                setTab("windows");
-                refreshWindows();
-              }}
-            >
-              Win ({windows.length})
-            </button>
-            <button className={`tab ${tab === "uia" ? "active" : ""}`} onClick={() => setTab("uia")}>
-              UIA
-            </button>
-            <button className={`tab ${tab === "log" ? "active" : ""}`} onClick={() => setTab("log")}>
-              Log
+        <div className="panel">
+          <div className="panel-head">
+            <div className="tabs">
+              <button className={`tab ${tab === "live" ? "active" : ""}`} onClick={() => setTab("live")}>
+                Live
+              </button>
+              <button className={`tab ${tab === "tools" ? "active" : ""}`} onClick={() => setTab("tools")}>
+                Tools
+              </button>
+              <button
+                className={`tab ${tab === "windows" ? "active" : ""}`}
+                onClick={() => {
+                  setTab("windows");
+                  refreshWindows();
+                }}
+              >
+                Win ({windows.length})
+              </button>
+              <button className={`tab ${tab === "uia" ? "active" : ""}`} onClick={() => setTab("uia")}>
+                UIA
+              </button>
+              <button className={`tab ${tab === "log" ? "active" : ""}`} onClick={() => setTab("log")}>
+                Log
+              </button>
+            </div>
+            <button className="close-panel" title="Collapse" onClick={() => toggleExpanded(false)}>
+              ✕
             </button>
           </div>
 
@@ -324,7 +326,7 @@ export default function App() {
                   <span>{hasKey ? "Vault OK" : "Not set"}</span>
                 </div>
                 <div className="meta">
-                  Stored securely in Windows Credential Manager (never logged or saved in plain files).
+                  Stored securely in Windows Credential Manager (never logged or saved on disk).
                 </div>
                 <select
                   className="input-field"
@@ -342,22 +344,17 @@ export default function App() {
                   onChange={(e) => setApiKeyInput(e.target.value)}
                 />
                 <div className="row">
-                  <button
-                    className="btn btn-primary"
-                    disabled={!apiKeyInput.trim()}
-                    onClick={handleSaveKey}
-                  >
+                  <button className="btn btn-dark" disabled={!apiKeyInput.trim()} onClick={handleSaveKey}>
                     Save Key
                   </button>
                   {hasKey && (
-                    <button className="btn btn-stop" onClick={handleDeleteKey}>
+                    <button className="btn btn-danger" onClick={handleDeleteKey}>
                       Remove
                     </button>
                   )}
                 </div>
                 <div className="meta">
-                  Shortcut: <strong>{hotkeyLabel}</strong> · Move mouse or type to pause ·{" "}
-                  <strong>Esc × 2</strong> emergency stop
+                  <strong>{hotkeyLabel}</strong> hide/show · <strong>Ctrl+,</strong> settings · <strong>Esc×2</strong> stop
                 </div>
               </div>
             )}
@@ -372,7 +369,7 @@ export default function App() {
                     </span>
                   </div>
                   <div className="row">
-                    <button className="btn btn-primary" disabled={busy} onClick={handleSmokeTest}>
+                    <button className="btn btn-dark" disabled={busy} onClick={handleSmokeTest}>
                       {busy ? "Running…" : "Notepad Smoke Test"}
                     </button>
                     <button className="btn" disabled={busy} onClick={() => handleCapture(null)}>
@@ -393,7 +390,6 @@ export default function App() {
                     </div>
                   )}
                 </div>
-
                 {capture && (
                   <div className="card">
                     <div className="card-title">
@@ -417,7 +413,7 @@ export default function App() {
                   </div>
                   <div className="row">
                     <button
-                      className="btn btn-xs btn-primary"
+                      className="btn btn-xs btn-dark"
                       onClick={() => invoke("focus_window", { hwnd: w.hwnd }).then(refreshWindows)}
                     >
                       Focus
