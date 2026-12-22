@@ -573,13 +573,17 @@ fn execute_tool(
             let (sw, sh) = input::primary_screen_size();
             let nx = args.get("x").and_then(|v| v.as_i64()).unwrap_or(500);
             let ny = args.get("y").and_then(|v| v.as_i64()).unwrap_or(500);
+            let button = args.get("button").and_then(|v| v.as_str()).unwrap_or("left");
+            let clicks = args.get("clicks").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
             let (x, y) = norm_to_screen(nx, ny, sw, sh);
-            match input::click_at(state, x, y) {
+            match input::click_at_ex(state, x, y, button, clicks) {
                 Ok(_) => (
                     json!({
                         "ok": true,
                         "clickedNorm": [nx, ny],
                         "clickedPx": [x, y],
+                        "button": button,
+                        "clicks": clicks.clamp(1, 3),
                         "active": active_window_summary()
                     }),
                     None,

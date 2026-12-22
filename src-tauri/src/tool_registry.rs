@@ -82,12 +82,14 @@ pub fn all_tools() -> Vec<ToolEntry> {
             declaration: || {
                 json!({
                     "name": "click_at",
-                    "description": "Glides smoothly to normalized (x, y) on a 0-1000 grid (0,0 = top-left, 1000,1000 = bottom-right) and left-clicks.",
+                    "description": "Glides smoothly to normalized (x, y) on a 0-1000 grid (0,0 = top-left, 1000,1000 = bottom-right) and clicks. Use clicks=2 for native double-click and button='right' for context menu.",
                     "parameters": {
                         "type": "OBJECT",
                         "properties": {
                             "x": { "type": "INTEGER", "description": "Horizontal coordinate 0..1000." },
-                            "y": { "type": "INTEGER", "description": "Vertical coordinate 0..1000." }
+                            "y": { "type": "INTEGER", "description": "Vertical coordinate 0..1000." },
+                            "button": { "type": "STRING", "description": "Optional: 'left' (default) or 'right'." },
+                            "clicks": { "type": "INTEGER", "description": "Optional: 1 (default) or 2 for native double-click." }
                         },
                         "required": ["x", "y"]
                     }
@@ -461,9 +463,9 @@ pub fn build_system_prompt() -> String {
     if !is_enabled("launch_app") && !is_enabled("set_window_state") && !is_enabled("inspect_uia") {
         parts.push(
             "You are in minimal vision mode: ALL pointer coordinates use a normalized 0-1000 grid (0,0 top-left, 1000,1000 bottom-right). \
-             Every action returns a fresh screenshot attached inside the tool response (clicks/drags are marked with a red crosshair). \
-             Execute ONE step at a time and inspect the returned screenshot + screenChanged before deciding the next step — never blindly batch actions. \
-             Never claim a task succeeded unless you visibly verified the result in the latest screenshot."
+             For double-clicking icons/files, ALWAYS call click_at with clicks=2 (never two separate click_at calls). \
+             Every action returns a fresh screenshot attached inside the tool response (clicks/drags are marked with a red crosshair) plus compact `ui` open-window context. \
+             Execute ONE step at a time and ALWAYS verify the red crosshair landed on the EXACT requested icon/button — if it hit a neighbor, adjust coordinates and retry instead of claiming success."
                 .to_string(),
         );
     }

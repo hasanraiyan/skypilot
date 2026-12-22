@@ -11,8 +11,8 @@ use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
     KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY,
-    VK_CONTROL, VK_RETURN,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+    MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_CONTROL, VK_RETURN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
@@ -435,39 +435,60 @@ pub fn press_hotkey(state: &SharedState, keys: &[String]) -> Result<(), String> 
 
 /// Multi-monitor & DPI-aware smooth move + left click (fast 140 ms Skydive-style glide).
 pub fn click_at(state: &SharedState, x: i32, y: i32) -> Result<(), String> {
+    click_at_ex(state, x, y, "left", 1)
+}
+
+/// Multi-monitor & DPI-aware smooth move + single/double left or right click.
+/// Native double-click uses a 55 ms inter-click gap (well inside Windows' 500 ms threshold).
+pub fn click_at_ex(
+    state: &SharedState,
+    x: i32,
+    y: i32,
+    button: &str,
+    clicks: u32,
+) -> Result<(), String> {
     smooth_move_to(state, x, y, 140)?;
-    if !state.is_active() {
-        return Err("Cancelled: session is not active.".to_string());
+    let (down_flag, up_flag) = if button.eq_ignore_ascii_case("right") {
+        (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP)
+    } else {
+        (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
+    };
+    let count = clicks.clamp(1, 3);
+    for i in 0..count {
+        if !state.is_active() {
+            return Err("Cancelled: session is not active.".to_string());
+        }
+        send_single(INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: 0,
+                    dwFlags: down_flag,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        })?;
+        thread::sleep(Duration::from_millis(18));
+        send_single(INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: 0,
+                    dwFlags: up_flag,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        })?;
+        if i + 1 < count {
+            thread::sleep(Duration::from_millis(55));
+        }
     }
-    let down = INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 {
-            mi: MOUSEINPUT {
-                dx: 0,
-                dy: 0,
-                mouseData: 0,
-                dwFlags: MOUSEEVENTF_LEFTDOWN,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    };
-    let up = INPUT {
-        r#type: INPUT_MOUSE,
-        Anonymous: INPUT_0 {
-            mi: MOUSEINPUT {
-                dx: 0,
-                dy: 0,
-                mouseData: 0,
-                dwFlags: MOUSEEVENTF_LEFTUP,
-                time: 0,
-                dwExtraInfo: 0,
-            },
-        },
-    };
-    send_single(down)?;
-    thread::sleep(Duration::from_millis(18));
-    send_single(up)?;
     Ok(())
 }
 
