@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
+import { getCurrentWindow, LogicalSize } from "@tauri-apps/api/window";
 import { isRegistered, register, unregister } from "@tauri-apps/plugin-global-shortcut";
 import type {
   CaptureResult,
@@ -17,9 +17,13 @@ const HOTKEY_CANDIDATES = [
   { accel: "Alt+Shift+Space", label: "Alt+Shift+Space" },
 ];
 
-type Tab = "control" | "windows" | "uia" | "settings" | "log";
+type DrawerTab = "live" | "tools" | "windows" | "uia" | "log";
 
 export default function App() {
+  const [expanded, setExpanded] = useState(false);
+  const [tab, setTab] = useState<DrawerTab>("live");
+  const [prompt, setPrompt] = useState("");
+  const [statusNote, setStatusNote] = useState<string | null>(null);
   const [state, setState] = useState<StateSnapshot>({
     status: "idle",
     reason: null,
@@ -27,7 +31,6 @@ export default function App() {
     lastStopLatencyMs: null,
     logs: [],
   });
-  const [tab, setTab] = useState<Tab>("control");
   const [activeWin, setActiveWin] = useState<WindowInfo | null>(null);
   const [windows, setWindows] = useState<WindowInfo[]>([]);
   const [capture, setCapture] = useState<CaptureResult | null>(null);
@@ -38,7 +41,30 @@ export default function App() {
   const [modelId, setModelId] = useState("gemini-live-1");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [hotkeyLabel, setHotkeyLabel] = useState<string>("Ctrl+Shift+Space");
+  const [hotkeyLabel, setHotkeyLabel] = useState("Ctrl+Shift+Space");
+
+  const resizeForMode = useCallback(async (open: boolean, showHint: boolean) => {
+    try {
+      const win = getCurrentWindow();
+      const targetHeight = open ? 520 : showHint ? 96 : 70;
+      await win.setSize(new LogicalSize(520, targetHeight));
+    } catch {
+      // Ignore if window resize is unsupported
+    }
+  }, []);
+
+  const toggleExpanded = useCallback(
+    async (force?: boolean) => {
+      const next = force ?? !expanded;
+      setExpanded(next);
+      await resizeForMode(next, Boolean(statusNote || error));
+      if (next) {
+        invoke<WindowInfo[]>("list_windows").then(setWindows).catch(() => {});
+        invoke<WindowInfo | null>("get_active_window").then(setActiveWin).catch(() => {});
+      }
+    },
+    [expanded, statusNote, error, resizeForMode],
+  );
 
   const refreshWindows = useCallback(async () => {
     try {
@@ -56,17 +82,14 @@ export default function App() {
   useEffect(() => {
     invoke<StateSnapshot>("get_state").then(setState).catch(() => {});
     invoke<boolean>("has_gemini_api_key").then(setHasKey).catch(() => {});
-    refreshWindows();
+    resizeForMode(false, false);
 
     const unlistenPromise = listen<StateSnapshot>("skypilot://state", (ev) => {
       setState(ev.payload);
+      if (ev.payload.status === "paused" || ev.payload.status === "stopped") {
+        setStatusNote(ev.payload.reason);
+      }
     });
-
-    const interval = window.setInterval(() => {
-      invoke<WindowInfo | null>("get_active_window")
-        .then(setActiveWin)
-        .catch(() => {});
-    }, 1500);
 
     let cancelled = false;
     let boundHotkey: string | null = null;
@@ -95,21 +118,42 @@ export default function App() {
           setHotkeyLabel(candidate.label);
           return;
         } catch {
-          // Try next fallback shortcut
+          // Try fallback
         }
       }
-      if (!cancelled) {
-        setHotkeyLabel("Tray icon");
-      }
+      if (!cancelled) setHotkeyLabel("Tray icon");
     })();
 
     return () => {
       cancelled = true;
-      window.clearInterval(interval);
       unlistenPromise.then((fn) => fn());
       if (boundHotkey) unregister(boundHotkey).catch(() => {});
     };
-  }, [refreshWindows]);
+  }, [resizeForMode]);
+
+  useEffect(() => {
+    if (!expanded) {
+      resizeForMode(false, Boolean(statusNote || error));
+    }
+  }, [expanded, statusNote, error, resizeForMode]);
+
+  const handlePromptSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const text = prompt.trim();
+    if (!text) return;
+    setError(null);
+
+    if (!hasKey) {
+      setStatusNote("Add your Gemini API key in Settings (⚙) first");
+      setTab("live");
+      await toggleExpanded(true);
+      return;
+    }
+
+    // Until Phase 3 Live WebSocket is wired, give clear feedback
+    setPrompt("");
+    setStatusNote(`Queued: "${text}" — Phase 3 Gemini Live wiring next`);
+  };
 
   const handleCapture = async (hwnd: number | null) => {
     setError(null);
@@ -118,7 +162,7 @@ export default function App() {
       const res = await invoke<CaptureResult>("capture_target", { hwnd });
       setCapture(res);
       setVerifyNote(null);
-      setTab("control");
+      setTab("tools");
     } catch (e) {
       setError(String(e));
     } finally {
@@ -148,7 +192,7 @@ export default function App() {
       const res = await invoke<SmokeTestResult>("run_notepad_smoke_test");
       setCapture(res.capture);
       setVerifyNote({ ok: res.verified, text: res.verificationNote });
-      await refreshWindows();
+      setStatusNote(res.verified ? "✓ Notepad test verified" : res.verificationNote);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -162,6 +206,7 @@ export default function App() {
       await invoke("save_gemini_api_key", { apiKey: apiKeyInput });
       setApiKeyInput("");
       setHasKey(true);
+      setStatusNote("API key saved in Windows Credential Manager");
     } catch (e) {
       setError(String(e));
     }
@@ -172,6 +217,7 @@ export default function App() {
     try {
       await invoke("delete_gemini_api_key");
       setHasKey(false);
+      setStatusNote("API key removed");
     } catch (e) {
       setError(String(e));
     }
@@ -187,344 +233,263 @@ export default function App() {
 
   return (
     <div className="shell">
-      <div className="titlebar" data-tauri-drag-region>
-        <div className="brand" data-tauri-drag-region>
-          <span className="brand-dot" />
-          <span className="brand-name">SkyPilot</span>
-          <span className="brand-sub">Phase 2</span>
-        </div>
-        <div className="win-btns">
+      <form className="bar" onSubmit={handlePromptSubmit} data-tauri-drag-region>
+        <span
+          className={`orb ${state.status}`}
+          title={`SkyPilot (${state.status}) — drag to move`}
+          data-tauri-drag-region
+        />
+        <input
+          className="prompt-input"
+          type="text"
+          autoFocus
+          placeholder="Ask SkyPilot to do anything…"
+          value={prompt}
+          onChange={(e) => setPrompt(e.target.value)}
+        />
+        <div className="bar-actions">
+          {state.status === "active" ? (
+            <button
+              type="button"
+              className="bar-btn stop"
+              title="Stop (Esc × 2)"
+              onClick={() => invoke<StateSnapshot>("stop_session").then(setState)}
+            >
+              Stop
+            </button>
+          ) : (
+            <button type="submit" className="bar-btn send" title="Run">
+              →
+            </button>
+          )}
           <button
-            className="icon-btn"
-            title={`Hide to tray (${hotkeyLabel})`}
-            onClick={() => getCurrentWindow().hide()}
+            type="button"
+            className="bar-btn ghost"
+            title={expanded ? "Compact mode" : "Settings & debug tools"}
+            onClick={() => toggleExpanded()}
           >
-            —
+            {expanded ? "▾" : "⚙"}
           </button>
           <button
-            className="icon-btn"
-            title="Close"
-            onClick={() => getCurrentWindow().close()}
+            type="button"
+            className="bar-btn ghost"
+            title={`Hide (${hotkeyLabel})`}
+            onClick={() => getCurrentWindow().hide()}
           >
             ✕
           </button>
         </div>
-      </div>
+      </form>
 
-      <div className="status-bar">
-        <span className={`pill ${state.status}`}>
-          <span className="pill-dot" />
-          {state.status}
-        </span>
-        <div className="controls">
-          <button
-            className="btn btn-primary"
-            disabled={state.status === "active"}
-            onClick={() => invoke<StateSnapshot>("start_session").then(setState)}
-          >
-            Start
-          </button>
-          <button
-            className="btn btn-warn"
-            disabled={state.status !== "active"}
-            onClick={() => invoke<StateSnapshot>("pause_session").then(setState)}
-          >
-            Pause
-          </button>
-          <button
-            className="btn btn-stop"
-            onClick={() => invoke<StateSnapshot>("stop_session").then(setState)}
-          >
-            Stop
-          </button>
+      {!expanded && (statusNote || error) && (
+        <div className="mini-status">
+          <span style={{ color: error ? "#fecaca" : undefined }}>{error || statusNote}</span>
+          <span style={{ opacity: 0.6 }}>{hotkeyLabel}</span>
         </div>
-      </div>
+      )}
 
-      <div className="telemetry">
-        <div className="metric">
-          <div className="metric-label">WGC Capture</div>
-          <div className="metric-val">
-            {state.lastCaptureMs != null ? `${state.lastCaptureMs.toFixed(1)} ms` : "—"}
+      {expanded && (
+        <div className="drawer">
+          <div className="tabs">
+            <button className={`tab ${tab === "live" ? "active" : ""}`} onClick={() => setTab("live")}>
+              Live
+            </button>
+            <button className={`tab ${tab === "tools" ? "active" : ""}`} onClick={() => setTab("tools")}>
+              Tools
+            </button>
+            <button
+              className={`tab ${tab === "windows" ? "active" : ""}`}
+              onClick={() => {
+                setTab("windows");
+                refreshWindows();
+              }}
+            >
+              Win ({windows.length})
+            </button>
+            <button className={`tab ${tab === "uia" ? "active" : ""}`} onClick={() => setTab("uia")}>
+              UIA
+            </button>
+            <button className={`tab ${tab === "log" ? "active" : ""}`} onClick={() => setTab("log")}>
+              Log
+            </button>
           </div>
-        </div>
-        <div className="metric">
-          <div className="metric-label">Last Stop</div>
-          <div className="metric-val">
-            {state.lastStopLatencyMs != null ? `${state.lastStopLatencyMs.toFixed(2)} ms` : "—"}
-          </div>
-        </div>
-        <div className="metric">
-          <div className="metric-label">API Key</div>
-          <div className="metric-val">{hasKey ? "Vault OK" : "Not set"}</div>
-        </div>
-      </div>
 
-      {state.reason && <div className="reason">{state.reason}</div>}
+          <div className="body">
+            {error && <div className="error-box">{error}</div>}
 
-      <div className="tabs">
-        <button className={`tab ${tab === "control" ? "active" : ""}`} onClick={() => setTab("control")}>
-          Control
-        </button>
-        <button
-          className={`tab ${tab === "windows" ? "active" : ""}`}
-          onClick={() => {
-            setTab("windows");
-            refreshWindows();
-          }}
-        >
-          Win ({windows.length})
-        </button>
-        <button className={`tab ${tab === "uia" ? "active" : ""}`} onClick={() => setTab("uia")}>
-          UIA
-        </button>
-        <button className={`tab ${tab === "settings" ? "active" : ""}`} onClick={() => setTab("settings")}>
-          Live
-        </button>
-        <button className={`tab ${tab === "log" ? "active" : ""}`} onClick={() => setTab("log")}>
-          Log
-        </button>
-      </div>
-
-      <div className="body">
-        {error && <div className="error-box">{error}</div>}
-
-        {tab === "control" && (
-          <>
-            <div className="card">
-              <div className="card-title">
-                <span>Active Window</span>
-                <button className="btn btn-xs" onClick={refreshWindows}>
-                  Refresh
-                </button>
-              </div>
-              {activeWin ? (
-                <>
-                  <div className="active-win-title">{activeWin.title}</div>
-                  <div className="active-win-meta">
-                    {activeWin.processName} · PID {activeWin.pid} · {activeWin.width}×{activeWin.height}
-                  </div>
-                </>
-              ) : (
-                <div className="active-win-meta">No readable foreground window</div>
-              )}
-              <div className="row">
-                <button
-                  className="btn btn-primary"
-                  disabled={busy}
-                  onClick={() => handleCapture(null)}
-                >
-                  Capture Monitor
-                </button>
-                <button
-                  className="btn"
-                  disabled={busy || !activeWin}
-                  onClick={() => activeWin && handleCapture(activeWin.hwnd)}
-                >
-                  Capture Active
-                </button>
-                <button
-                  className="btn"
-                  disabled={busy || !activeWin}
-                  onClick={() => activeWin && handleInspectUia(activeWin.hwnd)}
-                >
-                  Inspect UIA
-                </button>
-              </div>
-            </div>
-
-            <div className="card">
-              <div className="card-title">
-                <span>Verified Smoke Test</span>
-                <span>Medium Integrity</span>
-              </div>
-              <div className="active-win-meta">
-                Opens Notepad, pastes cleanly (fixes Win11 Unicode repeats), verifies exact text via UIA, and captures WGC proof.
-              </div>
-              <div className="row">
-                <button className="btn btn-primary" disabled={busy} onClick={handleSmokeTest}>
-                  {busy ? "Running…" : "Run Verified Notepad Test"}
-                </button>
-              </div>
-              {verifyNote && (
-                <div className={`verify-badge ${verifyNote.ok ? "ok" : "warn"}`}>
-                  {verifyNote.ok ? "✓ " : "⚠ "}
-                  {verifyNote.text}
-                </div>
-              )}
-            </div>
-
-            {capture && (
+            {tab === "live" && (
               <div className="card">
                 <div className="card-title">
-                  <span>{capture.method}</span>
-                  <span>
-                    {capture.width}×{capture.height} · {capture.captureMs.toFixed(1)} ms
-                  </span>
+                  <span>Gemini Live API</span>
+                  <span>{hasKey ? "Vault OK" : "Not set"}</span>
                 </div>
-                <img className="preview" src={capture.imageDataUrl} alt="WGC capture preview" />
-              </div>
-            )}
-          </>
-        )}
-
-        {tab === "windows" && (
-          <>
-            {windows.map((w) => (
-              <div key={w.hwnd} className={`win-item ${w.isActive ? "is-active" : ""}`}>
-                <div className="win-title">{w.title}</div>
-                <div className="win-meta">
-                  {w.processName} · {w.width}×{w.height}
-                  {w.isMinimized ? " · minimized" : ""}
+                <div className="meta">
+                  Stored securely in Windows Credential Manager (never logged or saved in plain files).
                 </div>
+                <select
+                  className="input-field"
+                  value={modelId}
+                  onChange={(e) => setModelId(e.target.value)}
+                >
+                  <option value="gemini-live-1">gemini-live-1 (GA / Stable)</option>
+                  <option value="gemini-live-duplex-1">gemini-live-duplex-1 (Full-duplex)</option>
+                </select>
+                <input
+                  className="input-field"
+                  type="password"
+                  placeholder={hasKey ? "Enter new key to replace…" : "Paste Gemini API key…"}
+                  value={apiKeyInput}
+                  onChange={(e) => setApiKeyInput(e.target.value)}
+                />
                 <div className="row">
                   <button
-                    className="btn btn-xs btn-primary"
-                    onClick={() => invoke("focus_window", { hwnd: w.hwnd }).then(refreshWindows)}
+                    className="btn btn-primary"
+                    disabled={!apiKeyInput.trim()}
+                    onClick={handleSaveKey}
                   >
-                    Focus
+                    Save Key
                   </button>
-                  <button
-                    className="btn btn-xs"
-                    disabled={busy || w.isMinimized}
-                    onClick={() => handleCapture(w.hwnd)}
-                  >
-                    Capture
-                  </button>
-                  <button
-                    className="btn btn-xs"
-                    disabled={busy || w.isMinimized}
-                    onClick={() => handleInspectUia(w.hwnd)}
-                  >
-                    UIA
-                  </button>
-                  <button
-                    className="btn btn-xs"
-                    onClick={() =>
-                      invoke("set_window_state", {
-                        hwnd: w.hwnd,
-                        action: w.isMinimized ? "restore" : "minimize",
-                      }).then(refreshWindows)
-                    }
-                  >
-                    {w.isMinimized ? "Restore" : "Min"}
-                  </button>
+                  {hasKey && (
+                    <button className="btn btn-stop" onClick={handleDeleteKey}>
+                      Remove
+                    </button>
+                  )}
+                </div>
+                <div className="meta">
+                  Shortcut: <strong>{hotkeyLabel}</strong> · Move mouse or type to pause ·{" "}
+                  <strong>Esc × 2</strong> emergency stop
                 </div>
               </div>
-            ))}
-          </>
-        )}
+            )}
 
-        {tab === "uia" && (
-          <>
-            {!uiaSnap ? (
-              <div className="card">
-                <div className="active-win-meta">
-                  Pick any window in the <strong>Win</strong> tab and click <strong>UIA</strong> (or <strong>Inspect UIA</strong> on Control) to read real Windows accessibility controls.
-                </div>
-              </div>
-            ) : (
+            {tab === "tools" && (
               <>
                 <div className="card">
                   <div className="card-title">
+                    <span>Diagnostics</span>
                     <span>
-                      {uiaSnap.elementCount} controls · {uiaSnap.elapsedMs.toFixed(1)} ms
-                      {uiaSnap.truncated ? " (capped)" : ""}
+                      {state.lastCaptureMs != null ? `WGC ${state.lastCaptureMs.toFixed(1)} ms` : "Ready"}
                     </span>
+                  </div>
+                  <div className="row">
+                    <button className="btn btn-primary" disabled={busy} onClick={handleSmokeTest}>
+                      {busy ? "Running…" : "Notepad Smoke Test"}
+                    </button>
+                    <button className="btn" disabled={busy} onClick={() => handleCapture(null)}>
+                      Capture Monitor
+                    </button>
+                    <button
+                      className="btn"
+                      disabled={busy || !activeWin}
+                      onClick={() => activeWin && handleInspectUia(activeWin.hwnd)}
+                    >
+                      Inspect UIA
+                    </button>
+                  </div>
+                  {verifyNote && (
+                    <div className={`verify-badge ${verifyNote.ok ? "ok" : "warn"}`}>
+                      {verifyNote.ok ? "✓ " : "⚠ "}
+                      {verifyNote.text}
+                    </div>
+                  )}
+                </div>
+
+                {capture && (
+                  <div className="card">
+                    <div className="card-title">
+                      <span>{capture.method}</span>
+                      <span>
+                        {capture.width}×{capture.height} · {capture.captureMs.toFixed(1)} ms
+                      </span>
+                    </div>
+                    <img className="preview" src={capture.imageDataUrl} alt="WGC preview" />
+                  </div>
+                )}
+              </>
+            )}
+
+            {tab === "windows" &&
+              windows.map((w) => (
+                <div key={w.hwnd} className="win-item">
+                  <div className="win-title">{w.title}</div>
+                  <div className="meta">
+                    {w.processName} · {w.width}×{w.height}
+                  </div>
+                  <div className="row">
+                    <button
+                      className="btn btn-xs btn-primary"
+                      onClick={() => invoke("focus_window", { hwnd: w.hwnd }).then(refreshWindows)}
+                    >
+                      Focus
+                    </button>
                     <button
                       className="btn btn-xs"
-                      disabled={busy}
-                      onClick={() => handleInspectUia(uiaSnap.hwnd)}
+                      disabled={busy || w.isMinimized}
+                      onClick={() => handleCapture(w.hwnd)}
                     >
-                      Refresh
+                      Capture
+                    </button>
+                    <button
+                      className="btn btn-xs"
+                      disabled={busy || w.isMinimized}
+                      onClick={() => handleInspectUia(w.hwnd)}
+                    >
+                      UIA
                     </button>
                   </div>
                 </div>
-                {uiaSnap.elements.map((el) => (
-                  <div key={`${el.index}-${el.name}`} className="uia-row">
-                    <div className="uia-info">
-                      <div className="uia-type">
-                        {el.controlType} · {el.width}×{el.height}
-                      </div>
-                      <div className="uia-name" title={el.name}>
-                        {el.name}
-                      </div>
-                    </div>
-                    <button
-                      className="btn btn-xs"
-                      disabled={!el.isEnabled}
-                      onClick={() =>
-                        invoke<string>("uia_invoke_element", {
-                          hwnd: uiaSnap.hwnd,
-                          name: el.name,
-                          controlType: el.controlType,
-                          fallbackX: Math.round(el.x + el.width / 2),
-                          fallbackY: Math.round(el.y + el.height / 2),
-                        }).catch((e) => setError(String(e)))
-                      }
-                    >
-                      Invoke
-                    </button>
+              ))}
+
+            {tab === "uia" &&
+              (!uiaSnap ? (
+                <div className="card">
+                  <div className="meta">
+                    Pick a window in <strong>Win</strong> and click <strong>UIA</strong> to inspect controls.
                   </div>
-                ))}
-              </>
-            )}
-          </>
-        )}
+                </div>
+              ) : (
+                <>
+                  <div className="meta">
+                    {uiaSnap.elementCount} controls · {uiaSnap.elapsedMs.toFixed(1)} ms
+                  </div>
+                  {uiaSnap.elements.map((el) => (
+                    <div key={`${el.index}-${el.name}`} className="uia-row">
+                      <div className="uia-info">
+                        <div className="uia-type">{el.controlType}</div>
+                        <div className="uia-name" title={el.name}>
+                          {el.name}
+                        </div>
+                      </div>
+                      <button
+                        className="btn btn-xs"
+                        disabled={!el.isEnabled}
+                        onClick={() =>
+                          invoke<string>("uia_invoke_element", {
+                            hwnd: uiaSnap.hwnd,
+                            name: el.name,
+                            controlType: el.controlType,
+                            fallbackX: Math.round(el.x + el.width / 2),
+                            fallbackY: Math.round(el.y + el.height / 2),
+                          }).catch((e) => setError(String(e)))
+                        }
+                      >
+                        Invoke
+                      </button>
+                    </div>
+                  ))}
+                </>
+              ))}
 
-        {tab === "settings" && (
-          <div className="card">
-            <div className="card-title">
-              <span>Gemini Live Setup</span>
-              <span>{hasKey ? "Stored in Vault" : "Not configured"}</span>
-            </div>
-            <div className="active-win-meta">
-              Your API key is stored directly in <strong>Windows Credential Manager</strong> — never written to JSON files or logs.
-            </div>
-            <select
-              className="input-field"
-              value={modelId}
-              onChange={(e) => setModelId(e.target.value)}
-            >
-              <option value="gemini-live-1">gemini-live-1 (GA / Stable)</option>
-              <option value="gemini-live-duplex-1">gemini-live-duplex-1 (Full-duplex v1beta)</option>
-            </select>
-            <input
-              className="input-field"
-              type="password"
-              placeholder={hasKey ? "Enter new key to replace stored key…" : "Paste Gemini API key…"}
-              value={apiKeyInput}
-              onChange={(e) => setApiKeyInput(e.target.value)}
-            />
-            <div className="row">
-              <button
-                className="btn btn-primary"
-                disabled={!apiKeyInput.trim()}
-                onClick={handleSaveKey}
-              >
-                Save to Credential Manager
-              </button>
-              {hasKey && (
-                <button className="btn btn-stop" onClick={handleDeleteKey}>
-                  Remove Key
-                </button>
-              )}
-            </div>
+            {tab === "log" &&
+              [...state.logs].reverse().map((entry, idx) => (
+                <div key={`${entry.timestampMs}-${idx}`} className={`log-row ${entry.level}`}>
+                  <span className="log-time">{formatTime(entry.timestampMs)}</span>
+                  {entry.message}
+                </div>
+              ))}
           </div>
-        )}
-
-        {tab === "log" && (
-          <div className="log-list">
-            {[...state.logs].reverse().map((entry, idx) => (
-              <div key={`${entry.timestampMs}-${idx}`} className={`log-row ${entry.level}`}>
-                <span className="log-time">{formatTime(entry.timestampMs)}</span>
-                {entry.message}
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-
-      <div className="hint">{hotkeyLabel} toggle · Move mouse or type to pause · Esc×2 emergency stop</div>
+        </div>
+      )}
     </div>
   );
 }

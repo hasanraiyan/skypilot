@@ -11,6 +11,7 @@
     "core:window:allow-minimize",
     "core:window:allow-close",
     "core:window:allow-set-focus",
+    "core:window:allow-set-size",
     "core:window:allow-is-visible",
     "global-shortcut:allow-register",
     "global-shortcut:allow-unregister",
