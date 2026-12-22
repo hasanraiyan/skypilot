@@ -4,18 +4,45 @@ use std::time::Duration;
 
 const DESIGNER_MODELS: &[&str] = &["gemini-2.5-flash", "gemini-3.5-flash-lite"];
 
-const DESIGNER_PROMPT: &str = "\
-You are a world-class UI/SVG visual designer for a desktop overlay (like HeyClicky / Apple Keynote). \
-Given the user's request, output ONLY a single self-contained HTML snippet (NO markdown fences, NO explanations, NO <script> tags, NO external URLs/fonts). \
-Design rules: \
-- Root container fits cleanly inside 560x420px with transparent outer margin and a sleek rounded card (border-radius:24px, crisp translucent glass/dark-slate or crisp white surface, soft box-shadow, padding:20px). \
-- Use clean CSS Flexbox/Grid, refined typography ('Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif), generous whitespace, harmonious gradients, subtle drop-shadows, and smooth CSS @keyframes animations (e.g. gentle float, glowing flame flicker, dashed arrow flow). \
-- For illustrations (rockets, icons, machines, scenes), craft rich multi-layered inline <svg> with <linearGradient>/<radialGradient>, crisp highlights, shading, and smooth curves (NOT crude triangles!). \
-- For diagrams/flowcharts, use aligned rounded node cards with crisp colored icons, clear labels, and neat connecting SVG arrows. \
-- Output ONLY valid HTML+CSS+SVG markup starting with <style> or <div>.";
+fn build_designer_prompt(dark_bg: bool) -> String {
+    let (card_theme, text_hex, muted_hex, surface_hex, border_hex) = if dark_bg {
+        (
+            "DARK FROSTED GLASS",
+            "#f8fafc",
+            "#94a3b8",
+            "rgba(15, 23, 42, 0.94)",
+            "rgba(255, 255, 255, 0.14)",
+        )
+    } else {
+        (
+            "LIGHT FROSTED GLASS",
+            "#0f172a",
+            "#475569",
+            "rgba(255, 255, 255, 0.95)",
+            "rgba(15, 23, 42, 0.10)",
+        )
+    };
 
-/// Generates a polished, safe HTML+CSS+SVG floating visual card using a fast design model.
-pub async fn generate_visual_html(prompt: &str) -> Result<String, String> {
+    format!(
+        "You are a world-class UI/SVG visual designer for a desktop overlay (like HeyClicky / Apple Keynote). \
+         Output ONLY a single self-contained HTML snippet (NO markdown fences, NO explanations, NO <script> tags, NO external URLs/fonts). \
+         THEME (MANDATORY for legibility): {card_theme} \
+         - Card background: {surface_hex} with border: 1px solid {border_hex}, border-radius: 22px, padding: 18px 22px. \
+         - Primary text color: {text_hex} (HIGH CONTRAST, never dark-on-dark or light-on-light!). \
+         - Secondary/muted text color: {muted_hex}. \
+         LAYOUT & QUALITY RULES: \
+         - Everything MUST fit cleanly inside 600x430px with ZERO scrollbars (overflow:hidden everywhere). \
+         - Use clean CSS Flexbox/Grid with gap, crisp system sans-serif ('Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif). \
+         - Put titles above the SVG and bullet summaries below the SVG in separate flex sections (NEVER float text over dark edges!). \
+         - Inside inline <svg>, give every label a solid pill background <rect> AND position labels in clear empty space so text NEVER overlaps rockets, arrows, or shapes. \
+         - Use rich <linearGradient>/<radialGradient>, soft drop-shadows, smooth curves, and subtle CSS @keyframes animations (gentle float, glowing flame flicker, dashed flow). \
+         - Always set width:100%; height:auto; max-height:280px; display:block; on the <svg> so it never clips or scrolls. \
+         - Start directly with <style> or <div>."
+    )
+}
+
+/// Generates a polished, theme-adaptive HTML+CSS+SVG floating visual card using a fast design model.
+pub async fn generate_visual_html(prompt: &str, dark_bg: bool) -> Result<String, String> {
     let api_key = credentials::read_api_key()
         .ok_or_else(|| "Gemini API key missing in Credential Manager.".to_string())?;
     let client = reqwest::Client::builder()
@@ -23,15 +50,16 @@ pub async fn generate_visual_html(prompt: &str) -> Result<String, String> {
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
 
+    let sys_prompt = build_designer_prompt(dark_bg);
     let mut last_err = String::new();
     for &model in DESIGNER_MODELS {
         let url = format!(
             "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
         );
         let body = json!({
-            "systemInstruction": { "parts": [{ "text": DESIGNER_PROMPT }] },
+            "systemInstruction": { "parts": [{ "text": sys_prompt }] },
             "contents": [{ "role": "user", "parts": [{ "text": prompt }] }],
-            "generationConfig": { "temperature": 0.45, "maxOutputTokens": 4096 }
+            "generationConfig": { "temperature": 0.35, "maxOutputTokens": 4096 }
         });
         let resp = match client
             .post(&url)
@@ -95,7 +123,7 @@ fn strip_code_fences(s: &str) -> String {
     trimmed.to_string()
 }
 
-/// Removes `<script>` blocks and inline `on*` event attributes for safe sandboxed rendering.
+/// Removes `<script>` blocks for safe sandboxed rendering.
 pub fn sanitize_visual_html(html: &str) -> String {
     let mut out = html.to_string();
     loop {
@@ -125,5 +153,13 @@ mod tests {
         assert!(!clean.contains("alert(1)"));
         assert!(clean.contains("<svg>"));
         assert!(clean.contains("<circle"));
+    }
+
+    #[test]
+    fn designer_prompt_adapts_contrast_to_background() {
+        assert!(build_designer_prompt(true).contains("DARK FROSTED GLASS"));
+        assert!(build_designer_prompt(true).contains("#f8fafc"));
+        assert!(build_designer_prompt(false).contains("LIGHT FROSTED GLASS"));
+        assert!(build_designer_prompt(false).contains("#0f172a"));
     }
 }

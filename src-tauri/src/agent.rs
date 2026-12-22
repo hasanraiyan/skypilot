@@ -1323,17 +1323,27 @@ async fn run_persistent_loop(
                                 let shared_bg = Arc::clone(&shared);
                                 let rec_bg = Arc::clone(&recorder);
                                 let brief_owned = brief.to_string();
+                                // Detect whether user's screen is dark or light from the 16×10 thumbnail luma!
+                                let dark_bg = live_stream
+                                    .as_ref()
+                                    .and_then(|s| s.latest())
+                                    .map(|f| {
+                                        let sum: u32 = f.thumb.iter().map(|&v| v as u32).sum();
+                                        (sum as f32 / f.thumb.len() as f32) < 135.0
+                                    })
+                                    .unwrap_or(true);
                                 tokio::spawn(async move {
-                                    match visual_designer::generate_visual_html(&brief_owned).await {
+                                    match visual_designer::generate_visual_html(&brief_owned, dark_bg).await {
                                         Ok(html) => {
                                             shared_bg.emit_fx(json!({
                                                 "type": "visual_card",
                                                 "html": html,
                                                 "durationMs": duration_ms,
+                                                "darkBg": dark_bg,
                                             }));
                                             rec_bg.record_event(
                                                 "fx.visual_card",
-                                                json!({ "prompt": brief_owned, "bytes": html.len(), "durationMs": duration_ms }),
+                                                json!({ "prompt": brief_owned, "darkBg": dark_bg, "bytes": html.len(), "durationMs": duration_ms }),
                                             );
                                             if let Some(dir) = rec_bg.dir_display() {
                                                 let path = std::path::Path::new(&dir)

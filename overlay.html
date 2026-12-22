@@ -168,12 +168,13 @@
         pointer-events: none;
       }
       .visual-card-frame {
-        width: 580px;
-        height: 440px;
+        width: 650px;
+        height: 490px;
         border: none;
         border-radius: 26px;
         background: transparent;
-        filter: drop-shadow(0 20px 50px rgba(15, 23, 42, 0.35));
+        overflow: hidden;
+        filter: drop-shadow(0 24px 60px rgba(0, 0, 0, 0.45));
         animation: card-pop-fade var(--card-dur, 12000ms) cubic-bezier(0.22, 1, 0.36, 1) forwards;
         pointer-events: none;
       }
@@ -218,17 +219,24 @@
       const annLabelLayer = document.getElementById("ann-label-layer");
       const visualHost = document.getElementById("visual-card-host");
 
-      function showVisualCard(htmlSnippet, durationMs) {
+      function showVisualCard(htmlSnippet, durationMs, darkBg = true) {
         visualHost.innerHTML = "";
         const dur = Math.min(30000, Math.max(3000, Number(durationMs) || 12000));
+        const bg = darkBg ? "rgba(15,23,42,0.92)" : "rgba(255,255,255,0.94)";
+        const fg = darkBg ? "#f8fafc" : "#0f172a";
+        const border = darkBg ? "rgba(255,255,255,0.14)" : "rgba(15,23,42,0.10)";
         const frame = document.createElement("iframe");
         frame.className = "visual-card-frame";
         frame.setAttribute("sandbox", "");
+        frame.setAttribute("scrolling", "no");
         frame.style.setProperty("--card-dur", `${dur}ms`);
         frame.srcdoc = `<!doctype html><html><head><meta charset="utf-8"/><style>
-          *{box-sizing:border-box;margin:0;padding:0;}
-          html,body{width:100%;height:100%;display:grid;place-items:center;background:transparent;overflow:hidden;font-family:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;}
-        </style></head><body>${htmlSnippet}</body></html>`;
+          *{box-sizing:border-box;margin:0;padding:0;scrollbar-width:none;}
+          *::-webkit-scrollbar{display:none;width:0;height:0;}
+          html,body{width:100%;height:100%;overflow:hidden!important;display:grid;place-items:center;background:transparent;color:${fg};font-family:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;}
+          .sk-shell{width:620px;max-width:620px;max-height:460px;overflow:hidden;border-radius:24px;background:${bg};border:1px solid ${border};color:${fg};padding:18px 22px;display:flex;flex-direction:column;gap:10px;}
+          .sk-shell svg{max-width:100%;max-height:300px;height:auto;display:block;margin:0 auto;}
+        </style></head><body><div class="sk-shell">${htmlSnippet}</div></body></html>`;
         visualHost.appendChild(frame);
         setTimeout(() => { if (frame.parentNode) frame.remove(); }, dur + 150);
       }
@@ -476,7 +484,7 @@
           clearAnnotations();
           visualHost.innerHTML = "";
         } else if (p.type === "visual_card") {
-          showVisualCard(p.html || "", p.durationMs);
+          showVisualCard(p.html || "", p.durationMs, p.darkBg !== false);
         }
       });
     </script>
