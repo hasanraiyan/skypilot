@@ -24,7 +24,7 @@ const ALLOWED_APPS: &[&str] = &[
 pub fn classify_tool(name: &str, args: &serde_json::Value) -> ActionRisk {
     match name {
         "list_windows" | "get_active_window" | "capture_screen" | "inspect_uia"
-        | "read_window_text" => ActionRisk::ReadOnly,
+        | "read_window_text" | "wait_ms" => ActionRisk::ReadOnly,
         "focus_window" | "move_mouse" | "click_at" | "type_text" | "press_key"
         | "invoke_element" => ActionRisk::Input,
         "launch_app" => {
