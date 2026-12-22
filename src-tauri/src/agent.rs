@@ -1311,6 +1311,26 @@ async fn run_persistent_loop(
                                 } else {
                                     (json!({ "ok": false, "error": format!("Unknown taskId: {tid}") }), None)
                                 }
+                            } else if name == "draw_on_screen" {
+                                let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
+                                if clear {
+                                    shared.emit_fx(json!({ "type": "clear_annotations" }));
+                                    (json!({ "ok": true, "cleared": true }), None)
+                                } else {
+                                    let shapes = args.get("shapes").cloned().unwrap_or_else(|| json!([]));
+                                    let duration_ms = args
+                                        .get("durationMs")
+                                        .and_then(|v| v.as_u64())
+                                        .unwrap_or(6500)
+                                        .clamp(1500, 25000);
+                                    let count = shapes.as_array().map(|a| a.len()).unwrap_or(0);
+                                    shared.emit_fx(json!({
+                                        "type": "annotate",
+                                        "shapes": shapes,
+                                        "durationMs": duration_ms,
+                                    }));
+                                    (json!({ "ok": true, "drawn": count, "durationMs": duration_ms }), None)
+                                }
                             } else if name == "cancel_task" {
                                 let tid = args.get("taskId").and_then(|v| v.as_str()).unwrap_or("");
                                 if let Some((cancel, _)) = bg_tasks.get(tid) {

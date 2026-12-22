@@ -129,11 +129,58 @@
         0%, 60% { opacity: 0.95; }
         100% { opacity: 0; }
       }
+      /* HeyClicky-style live SVG annotations (arrows, boxes, circles, labels) */
+      .ann-shape {
+        fill: none;
+        stroke-linecap: round;
+        stroke-linejoin: round;
+        filter: drop-shadow(0 2px 6px rgba(15, 23, 42, 0.25));
+      }
+      .ann-group {
+        animation: ann-fade var(--ann-dur, 6500ms) ease forwards;
+      }
+      @keyframes ann-fade {
+        0% { opacity: 0; }
+        5% { opacity: 1; }
+        84% { opacity: 1; }
+        100% { opacity: 0; }
+      }
+      .ann-pill {
+        position: fixed;
+        transform: translate(-50%, -100%);
+        padding: 4px 11px;
+        border-radius: 999px;
+        background: rgba(15, 23, 42, 0.88);
+        color: #f8fafc;
+        font: 600 12px/1.3 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+        white-space: nowrap;
+        box-shadow: 0 4px 14px rgba(15, 23, 42, 0.28);
+        border: 1.5px solid rgba(255, 255, 255, 0.18);
+        pointer-events: none;
+        animation: ann-fade var(--ann-dur, 6500ms) ease forwards;
+      }
     </style>
   </head>
   <body>
     <div id="edge-glow"></div>
-    <svg id="trail-svg" viewBox="0 0 1000 1000" preserveAspectRatio="none"></svg>
+    <svg id="trail-svg" viewBox="0 0 1000 1000" preserveAspectRatio="none">
+      <defs>
+        <marker id="ann-arrow-blue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#2563eb" />
+        </marker>
+        <marker id="ann-arrow-red" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#ef4444" />
+        </marker>
+        <marker id="ann-arrow-green" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#10b981" />
+        </marker>
+        <marker id="ann-arrow-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <path d="M 0 1 L 10 5 L 0 9 z" fill="#f59e0b" />
+        </marker>
+      </defs>
+      <g id="ann-svg-layer"></g>
+    </svg>
+    <div id="ann-label-layer"></div>
     <div id="fx-layer"></div>
 
     <script type="module">
@@ -142,6 +189,109 @@
       const glow = document.getElementById("edge-glow");
       const fxLayer = document.getElementById("fx-layer");
       const trailSvg = document.getElementById("trail-svg");
+      const annSvgLayer = document.getElementById("ann-svg-layer");
+      const annLabelLayer = document.getElementById("ann-label-layer");
+
+      const COLORS = {
+        blue: "#2563eb",
+        red: "#ef4444",
+        green: "#10b981",
+        amber: "#f59e0b",
+        yellow: "#f59e0b",
+      };
+      function pickColor(c) {
+        const key = String(c || "blue").toLowerCase();
+        return COLORS[key] || (key.startsWith("#") ? key : "#2563eb");
+      }
+      function arrowMarkerId(c) {
+        const key = String(c || "blue").toLowerCase();
+        if (key === "red") return "url(#ann-arrow-red)";
+        if (key === "green") return "url(#ann-arrow-green)";
+        if (key === "amber" || key === "yellow") return "url(#ann-arrow-amber)";
+        return "url(#ann-arrow-blue)";
+      }
+      function addLabelPill(nx, ny, text, color, durMs) {
+        if (!text) return;
+        const pill = document.createElement("div");
+        pill.className = "ann-pill";
+        pill.style.left = `${(nx / 10).toFixed(2)}vw`;
+        pill.style.top = `${Math.max(4, ny / 10).toFixed(2)}vh`;
+        pill.style.borderColor = color;
+        pill.style.setProperty("--ann-dur", `${durMs}ms`);
+        pill.textContent = String(text).slice(0, 64);
+        annLabelLayer.appendChild(pill);
+        setTimeout(() => pill.remove(), durMs + 120);
+      }
+      function clearAnnotations() {
+        annSvgLayer.innerHTML = "";
+        annLabelLayer.innerHTML = "";
+      }
+      function spawnAnnotations(shapes, durationMs) {
+        const dur = Math.min(25000, Math.max(1500, Number(durationMs) || 6500));
+        const g = document.createElementNS("http://www.w3.org/2000/svg", "g");
+        g.setAttribute("class", "ann-group");
+        g.style.setProperty("--ann-dur", `${dur}ms`);
+
+        for (const s of shapes || []) {
+          const kind = String(s.type || "").toLowerCase();
+          const color = pickColor(s.color);
+          if (kind === "circle") {
+            const cx = Number(s.x ?? 500);
+            const cy = Number(s.y ?? 500);
+            const r = Number(s.r ?? 36);
+            const el = document.createElementNS("http://www.w3.org/2000/svg", "ellipse");
+            el.setAttribute("class", "ann-shape");
+            el.setAttribute("cx", String(cx));
+            el.setAttribute("cy", String(cy));
+            el.setAttribute("rx", String(r));
+            el.setAttribute("ry", String(Math.round(r * 1.45)));
+            el.setAttribute("stroke", color);
+            el.setAttribute("stroke-width", "3.5");
+            g.appendChild(el);
+            addLabelPill(cx, cy - r * 1.55, s.label, color, dur);
+          } else if (kind === "box" || kind === "rect") {
+            const x = Number(s.x ?? 400);
+            const y = Number(s.y ?? 400);
+            const w = Number(s.w ?? 160);
+            const h = Number(s.h ?? 80);
+            const el = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+            el.setAttribute("class", "ann-shape");
+            el.setAttribute("x", String(x));
+            el.setAttribute("y", String(y));
+            el.setAttribute("width", String(w));
+            el.setAttribute("height", String(h));
+            el.setAttribute("rx", "10");
+            el.setAttribute("stroke", color);
+            el.setAttribute("stroke-width", "3.5");
+            el.setAttribute("fill", `${color}18`);
+            g.appendChild(el);
+            addLabelPill(x + w / 2, y - 8, s.label, color, dur);
+          } else if (kind === "arrow" || kind === "line") {
+            const x1 = Number(s.x1 ?? 300);
+            const y1 = Number(s.y1 ?? 300);
+            const x2 = Number(s.x2 ?? 500);
+            const y2 = Number(s.y2 ?? 500);
+            const el = document.createElementNS("http://www.w3.org/2000/svg", "line");
+            el.setAttribute("class", "ann-shape");
+            el.setAttribute("x1", String(x1));
+            el.setAttribute("y1", String(y1));
+            el.setAttribute("x2", String(x2));
+            el.setAttribute("y2", String(y2));
+            el.setAttribute("stroke", color);
+            el.setAttribute("stroke-width", "3.8");
+            if (kind === "arrow") {
+              el.setAttribute("marker-end", arrowMarkerId(s.color));
+            }
+            g.appendChild(el);
+            addLabelPill(x1, y1 - 10, s.label, color, dur);
+          } else if (kind === "text") {
+            addLabelPill(Number(s.x ?? 500), Number(s.y ?? 500), s.text || s.label, color, dur);
+          }
+        }
+
+        annSvgLayer.appendChild(g);
+        setTimeout(() => g.remove(), dur + 120);
+      }
 
       function spawnClick(nx, ny, clicks, label) {
         const node = document.createElement("div");
@@ -195,6 +345,10 @@
           spawnClick(p.x ?? 500, p.y ?? 500, p.clicks ?? 1, p.label ?? "");
         } else if (p.type === "drag") {
           spawnDrag(p.x1 ?? 0, p.y1 ?? 0, p.x2 ?? 0, p.y2 ?? 0);
+        } else if (p.type === "annotate") {
+          spawnAnnotations(p.shapes || [], p.durationMs);
+        } else if (p.type === "clear_annotations") {
+          clearAnnotations();
         }
       });
     </script>

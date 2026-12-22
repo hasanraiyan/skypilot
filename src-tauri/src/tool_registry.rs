@@ -39,8 +39,9 @@ pub struct ToolEntry {
 /// UI tasks run asynchronously in the background with a `taskId`, keeping the 4-dot UI,
 /// mic barge-in, and Stop button 100% responsive!
 pub const ACTIVE_TOOLS: &[&str] = &[
-    // Vision & async specialist
+    // Vision, async specialist & HeyClicky-style visual annotations
     "capture_screen",
+    "draw_on_screen",
     "run_computer_task",
     "check_task_status",
     "cancel_task",
@@ -105,6 +106,28 @@ pub fn all_tools() -> Vec<ToolEntry> {
                             "taskId": { "type": "STRING", "description": "The taskId to cancel." }
                         },
                         "required": ["taskId"]
+                    }
+                })
+            },
+        },
+        ToolEntry {
+            name: "draw_on_screen",
+            group: ToolGroup::Vision,
+            declaration: || {
+                json!({
+                    "name": "draw_on_screen",
+                    "description": "HeyClicky-style live SVG overlay: draws temporary non-blocking highlights, arrows, boxes, circles, and callout labels directly on top of the user's screen (normalized 0-1000 coords) to visually point at or explain something without clicking. Set clear=true to wipe existing drawings.",
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "shapes": {
+                                "type": "ARRAY",
+                                "description": "Array of shapes: {type:'circle'|'box'|'arrow'|'line'|'text', x, y, r?, w?, h?, x1?, y1?, x2?, y2?, color?:'blue'|'red'|'green'|'amber', label?, text?}",
+                                "items": { "type": "OBJECT" }
+                            },
+                            "durationMs": { "type": "INTEGER", "description": "Optional auto-fade duration in ms (1500-25000, default 6500)." },
+                            "clear": { "type": "BOOLEAN", "description": "Optional: clear all current screen annotations." }
+                        }
                     }
                 })
             },
@@ -516,6 +539,7 @@ pub fn build_system_prompt() -> String {
              You do NOT have direct mouse or keyboard tools — ALWAYS call `run_computer_task(goal)` for ANY action on the computer. \
              `run_computer_task` runs asynchronously in the background and returns a `taskId` immediately. \
              Give ONE brief acknowledgment when starting (e.g. 'On it!'), keep listening naturally, and use `check_task_status(taskId)`, `cancel_task(taskId)`, or `wait_ms(ms)` if needed. \
+             When the user asks to explain, point out, highlight, or visually guide something on screen without clicking, use `draw_on_screen(shapes)` to draw arrows, boxes, circles, and labels directly on top of the app! \
              When the system reports a background task completed or failed, give ONE concise confirmation of the actual result — never claim success if `ok` is false."
                 .to_string(),
         );
@@ -540,7 +564,7 @@ mod tests {
     #[test]
     fn all_tools_have_unique_names() {
         let tools = all_tools();
-        assert_eq!(tools.len(), 25);
+        assert_eq!(tools.len(), 26);
         let mut seen = HashSet::new();
         for t in &tools {
             assert!(seen.insert(t.name), "Duplicate tool name: {}", t.name);
@@ -550,13 +574,14 @@ mod tests {
     }
 
     #[test]
-    fn active_declarations_match_async_dual_brain_five() {
+    fn active_declarations_match_async_dual_brain_six() {
         let payload = active_declarations();
         let decls = payload[0]["functionDeclarations"].as_array().unwrap();
-        assert_eq!(decls.len(), 5);
+        assert_eq!(decls.len(), 6);
         let names: HashSet<&str> = decls.iter().map(|d| d["name"].as_str().unwrap()).collect();
         for expected in [
             "capture_screen",
+            "draw_on_screen",
             "run_computer_task",
             "check_task_status",
             "cancel_task",
@@ -571,8 +596,9 @@ mod tests {
     #[test]
     fn summary_mentions_counts_and_groups() {
         let s = active_summary();
-        assert!(s.starts_with("5/25 tools registered"));
+        assert!(s.starts_with("6/26 tools registered"));
         assert!(s.contains("vision:capture_screen"));
+        assert!(s.contains("vision:draw_on_screen"));
         assert!(s.contains("vision:run_computer_task"));
         assert!(s.contains("system:wait_ms"));
     }
