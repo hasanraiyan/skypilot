@@ -3,7 +3,7 @@ use std::mem::size_of;
 use std::ptr::copy_nonoverlapping;
 use std::thread;
 use std::time::Duration;
-use windows::Win32::Foundation::{HANDLE, HGLOBAL};
+use windows::Win32::Foundation::{HANDLE, HGLOBAL, POINT};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
 };
@@ -14,7 +14,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, VIRTUAL_KEY, VK_CONTROL, VK_RETURN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    GetCursorPos, GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN,
 };
 
 const CF_UNICODETEXT: u32 = 13;
@@ -236,22 +237,20 @@ pub fn press_vk(state: &SharedState, vk: u16) -> Result<(), String> {
     Ok(())
 }
 
-/// Multi-monitor & DPI-aware left click at virtual screen coordinates `(x, y)`.
-pub fn click_at(state: &SharedState, x: i32, y: i32) -> Result<(), String> {
-    if !state.is_active() {
-        return Err("Cancelled: session is not active.".to_string());
-    }
-    let (vx, vy, vw, vh) = unsafe {
+fn virtual_screen_metrics() -> (i32, i32, i32, i32) {
+    unsafe {
         (
             GetSystemMetrics(SM_XVIRTUALSCREEN),
             GetSystemMetrics(SM_YVIRTUALSCREEN),
             GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1),
             GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
         )
-    };
+    }
+}
+
+fn send_move_abs(x: i32, y: i32, vx: i32, vy: i32, vw: i32, vh: i32) -> Result<(), String> {
     let nx = (((x - vx) as f64 / vw as f64) * 65535.0).round() as i32;
     let ny = (((y - vy) as f64 / vh as f64) * 65535.0).round() as i32;
-
     let move_in = INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
@@ -265,6 +264,48 @@ pub fn click_at(state: &SharedState, x: i32, y: i32) -> Result<(), String> {
             },
         },
     };
+    send_single(move_in)
+}
+
+/// Moves the real Windows cursor smoothly along an ease-in-out cubic curve (Skydive-style),
+/// checking `state.is_active()` on every frame so physical takeover or Esc×2 halts mid-motion.
+pub fn smooth_move_to(state: &SharedState, target_x: i32, target_y: i32, duration_ms: u64) -> Result<(), String> {
+    let mut start = POINT::default();
+    unsafe {
+        let _ = GetCursorPos(&mut start);
+    }
+    let (vx, vy, vw, vh) = virtual_screen_metrics();
+    let steps = (duration_ms / 8).clamp(12, 120) as usize;
+    let step_delay = Duration::from_millis((duration_ms / steps as u64).max(4));
+
+    let dx = (target_x - start.x) as f64;
+    let dy = (target_y - start.y) as f64;
+
+    for i in 1..=steps {
+        if !state.is_active() {
+            return Err("Mouse motion interrupted (user takeover or stop).".to_string());
+        }
+        let t = i as f64 / steps as f64;
+        // Smooth ease-in-out cubic
+        let eased = if t < 0.5 {
+            4.0 * t * t * t
+        } else {
+            1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+        };
+        let cx = (start.x as f64 + dx * eased).round() as i32;
+        let cy = (start.y as f64 + dy * eased).round() as i32;
+        send_move_abs(cx, cy, vx, vy, vw, vh)?;
+        thread::sleep(step_delay);
+    }
+    Ok(())
+}
+
+/// Multi-monitor & DPI-aware smooth move + left click (Skydive-style visible cursor motion).
+pub fn click_at(state: &SharedState, x: i32, y: i32) -> Result<(), String> {
+    smooth_move_to(state, x, y, 280)?;
+    if !state.is_active() {
+        return Err("Cancelled: session is not active.".to_string());
+    }
     let down = INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
@@ -291,8 +332,8 @@ pub fn click_at(state: &SharedState, x: i32, y: i32) -> Result<(), String> {
             },
         },
     };
-    send_single(move_in)?;
     send_single(down)?;
+    thread::sleep(Duration::from_millis(20));
     send_single(up)?;
     Ok(())
 }

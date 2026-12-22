@@ -139,6 +139,31 @@ fn uia_invoke_element(
 }
 
 #[tauri::command]
+fn move_mouse_smooth(
+    ctx: State<'_, AppCtx>,
+    x: i32,
+    y: i32,
+    duration_ms: Option<u64>,
+) -> Result<(), String> {
+    if !ctx.shared.is_active() {
+        return Err("Start an Active session before moving the mouse.".to_string());
+    }
+    input::smooth_move_to(&ctx.shared, x, y, duration_ms.unwrap_or(320))?;
+    ctx.shared.log("ok", format!("Moved cursor smoothly to ({x}, {y})"));
+    Ok(())
+}
+
+#[tauri::command]
+fn click_at_smooth(ctx: State<'_, AppCtx>, x: i32, y: i32) -> Result<(), String> {
+    if !ctx.shared.is_active() {
+        return Err("Start an Active session before clicking.".to_string());
+    }
+    input::click_at(&ctx.shared, x, y)?;
+    ctx.shared.log("ok", format!("Clicked smoothly at ({x}, {y})"));
+    Ok(())
+}
+
+#[tauri::command]
 fn type_text(ctx: State<'_, AppCtx>, text: String, prefer_paste: Option<bool>) -> Result<usize, String> {
     if !ctx.shared.is_active() {
         return Err("Start an Active session before injecting keyboard input.".to_string());
@@ -312,6 +337,8 @@ pub fn run() {
             capture_target,
             inspect_window_uia,
             uia_invoke_element,
+            move_mouse_smooth,
+            click_at_smooth,
             type_text,
             has_gemini_api_key,
             save_gemini_api_key,
