@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 const PRIMARY_MODEL: &str = "gemini-4-hydrogen";
 const FALLBACK_MODEL: &str = "gemini-4-helium";
+const TERTIARY_MODEL: &str = "gemini-4-carbon";
 const DEFAULT_MAX_STEPS: usize = 12;
 
 fn system_prompt() -> &'static str {
@@ -73,7 +74,7 @@ async fn call_grounder_model(
     jpeg_b64: &str,
 ) -> Result<Value, String> {
     let url = format!(
-        "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
+        "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
     );
     let hist_text = if history.is_empty() {
         "none yet".to_string()
@@ -101,6 +102,7 @@ async fn call_grounder_model(
 
     let resp = client
         .post(&url)
+        .header("x-goog-api-key", api_key)
         .json(&body)
         .send()
         .await
@@ -142,7 +144,7 @@ pub async fn run_computer_task(
         return json!({ "ok": false, "error": "Gemini API key missing in Credential Manager." });
     };
     let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(22))
+        .timeout(Duration::from_secs(12))
         .build()
     {
         Ok(c) => c,
@@ -193,38 +195,38 @@ pub async fn run_computer_task(
         );
 
         let t0 = Instant::now();
-        let action = match call_grounder_model(
-            &client,
-            &api_key,
-            PRIMARY_MODEL,
-            goal,
-            &windows_info,
-            &history,
-            &safe_b64,
-        )
-        .await
-        {
-            Ok(a) => a,
-            Err(e1) => {
-                shared.log("warn", format!("ComputerAgent primary failed ({e1}) — trying {FALLBACK_MODEL}"));
-                match call_grounder_model(
-                    &client,
-                    &api_key,
-                    FALLBACK_MODEL,
-                    goal,
-                    &windows_info,
-                    &history,
-                    &safe_b64,
-                )
-                .await
-                {
-                    Ok(a) => a,
-                    Err(e2) => {
-                        recorder.record_event("cu.error", json!({ "step": step, "primary": e1, "fallback": e2 }));
-                        return json!({ "ok": false, "error": format!("ComputerAgent error: {e2}"), "steps": step - 1 });
-                    }
+        let mut chosen: Option<Value> = None;
+        let mut errors: Vec<String> = Vec::new();
+        for model in [PRIMARY_MODEL, FALLBACK_MODEL, TERTIARY_MODEL] {
+            if !shared.is_active() {
+                shared.log("stop", "ComputerAgent cancelled (stop/Esc×2)");
+                recorder.record_event("cu.cancelled", json!({ "step": step }));
+                return json!({ "ok": false, "error": "Cancelled by user (Esc×2 / Stop).", "steps": step - 1 });
+            }
+            match call_grounder_model(
+                &client,
+                &api_key,
+                model,
+                goal,
+                &windows_info,
+                &history,
+                &safe_b64,
+            )
+            .await
+            {
+                Ok(a) => {
+                    chosen = Some(a);
+                    break;
+                }
+                Err(e) => {
+                    shared.log("warn", format!("ComputerAgent {model} failed: {}", e.chars().take(120).collect::<String>()));
+                    errors.push(e);
                 }
             }
+        }
+        let Some(action) = chosen else {
+            recorder.record_event("cu.error", json!({ "step": step, "errors": errors }));
+            return json!({ "ok": false, "error": errors.join(" | "), "steps": step - 1 });
         };
         let latency_ms = t0.elapsed().as_millis();
         let kind = action.get("action").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
