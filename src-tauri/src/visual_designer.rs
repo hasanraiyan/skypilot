@@ -2,7 +2,7 @@ use crate::credentials;
 use serde_json::json;
 use std::time::Duration;
 
-const DESIGNER_MODELS: &[&str] = &["gemini-2.5-flash", "gemini-3.5-flash-lite"];
+const DESIGNER_MODELS: &[&str] = &["gemini-3.5-flash-lite", "gemini-2.5-flash"];
 
 fn build_designer_prompt(dark_bg: bool) -> String {
     let (card_theme, text_hex, muted_hex, surface_hex, border_hex) = if dark_bg {
@@ -59,7 +59,7 @@ pub async fn generate_visual_html(prompt: &str, dark_bg: bool) -> Result<String,
         let body = json!({
             "systemInstruction": { "parts": [{ "text": sys_prompt }] },
             "contents": [{ "role": "user", "parts": [{ "text": prompt }] }],
-            "generationConfig": { "temperature": 0.35, "maxOutputTokens": 4096 }
+            "generationConfig": { "temperature": 0.35, "maxOutputTokens": 3072 }
         });
         let resp = match client
             .post(&url)

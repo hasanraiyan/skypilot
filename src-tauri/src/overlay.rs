@@ -68,6 +68,7 @@ pub fn annotate_jpeg_b64(b64: &str, screen_w: u32, screen_h: u32, marker: Action
 /// Draws a very faint 0-1000 coordinate grid + crisp edge ticks onto the IN-MEMORY
 /// JPEG copy sent to Gemini Live so non-native computer-use models can read exact
 /// normalized (x, y) coordinates instead of guessing blindly.
+#[allow(dead_code)]
 pub fn draw_coord_grid_jpeg_b64(b64: &str) -> String {
     let Ok(bytes) = B64.decode(b64) else {
         return b64.to_string();
@@ -118,6 +119,7 @@ pub fn draw_coord_grid_jpeg_b64(b64: &str) -> String {
     }
 }
 
+#[allow(dead_code)]
 fn blend_px(img: &mut image::RgbaImage, x: i32, y: i32, rgb: [u8; 3], alpha: f32) {
     let w = img.width() as i32;
     let h = img.height() as i32;

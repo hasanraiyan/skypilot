@@ -1,6 +1,6 @@
 use crate::{
     capture, credentials, input, overlay, privacy, session_recorder, state::SharedState,
-    windows_api,
+    vision_policy, windows_api,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -306,6 +306,7 @@ pub async fn run_computer_task(
         shared.log("info", format!("CU[{step}] [{used_model}] ({latency_ms}ms) → {kind} {action}"));
         recorder.record_event("cu.action", json!({ "step": step, "model": used_model, "latencyMs": latency_ms, "action": action }));
 
+        let pre_thumb = frame.thumb;
         match kind.as_str() {
             "done" => {
                 let summary = action.get("summary").and_then(|v| v.as_str()).unwrap_or("Done").to_string();
@@ -324,6 +325,15 @@ pub async fn run_computer_task(
                 return res;
             }
             "click" => {
+                // NOCA-style stale-UI fencing: abort click if screen changed sharply while model was thinking.
+                if let Some(latest) = stream.latest() {
+                    let drift = vision_policy::thumbnail_diff(&pre_thumb, &latest.thumb);
+                    if drift >= 12.0 {
+                        shared.log("warn", format!("CU[{step}] stale UI (drift={drift:.1}) — re-observing"));
+                        history.push(format!("step {step}: skipped stale click (screen changed while thinking, drift={drift:.1})"));
+                        continue;
+                    }
+                }
                 let nx = action.get("x").and_then(|v| v.as_i64()).unwrap_or(500);
                 let ny = action.get("y").and_then(|v| v.as_i64()).unwrap_or(500);
                 let button = action.get("button").and_then(|v| v.as_str()).unwrap_or("left");

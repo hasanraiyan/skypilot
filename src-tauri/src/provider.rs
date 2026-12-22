@@ -3,6 +3,7 @@ use serde::Serialize;
 /// Model-agnostic provider abstraction so SkyPilot is never locked to one vendor.
 /// Gemini Live is the active voice+vision driver today; OpenAI, Anthropic, and
 /// local OpenAI-compatible servers (Ollama / LM Studio / UI-TARS) share this catalog.
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderKind {
@@ -12,6 +13,7 @@ pub enum ProviderKind {
     LocalOpenAiCompat,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderSpec {
@@ -24,6 +26,7 @@ pub struct ProviderSpec {
     pub local_only: bool,
 }
 
+#[allow(dead_code)]
 pub fn catalog() -> Vec<ProviderSpec> {
     vec![
         ProviderSpec {
