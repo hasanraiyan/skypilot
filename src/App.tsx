@@ -221,7 +221,6 @@ export default function App() {
     }
 
     const text = prompt.trim();
-    if (!text) return;
     setError(null);
 
     if (!hasKey) {
@@ -232,8 +231,8 @@ export default function App() {
 
     setPrompt("");
     try {
-      await invoke<string>("run_agent_prompt", {
-        prompt: text,
+      await invoke<boolean>("run_agent_prompt", {
+        prompt: text.length > 0 ? text : null,
         modelId,
       });
     } catch (err) {

@@ -24,6 +24,7 @@ use windows_api::WindowInfo;
 
 struct AppCtx {
     shared: Arc<SharedState>,
+    live: Arc<agent::LiveSessionManager>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -55,6 +56,7 @@ fn pause_session(ctx: State<'_, AppCtx>) -> StateSnapshot {
 
 #[tauri::command]
 fn stop_session(ctx: State<'_, AppCtx>) -> StateSnapshot {
+    ctx.live.stop();
     ctx.shared
         .transition(SessionStatus::Stopped, Some("User clicked Stop".to_string()), Some(0.0));
     ctx.shared.snapshot()
@@ -194,15 +196,16 @@ fn save_gemini_api_key(ctx: State<'_, AppCtx>, api_key: String) -> Result<(), St
 }
 
 #[tauri::command]
-async fn run_agent_prompt(
-    app: tauri::AppHandle,
+fn run_agent_prompt(
     ctx: State<'_, AppCtx>,
-    prompt: String,
+    prompt: Option<String>,
     model_id: Option<String>,
-) -> Result<String, String> {
-    let shared = Arc::clone(&ctx.shared);
+) -> Result<bool, String> {
     let model = model_id.unwrap_or_else(|| "gemini-4-live".to_string());
-    agent::run_prompt_session(app, shared, prompt, model).await
+    let reused = ctx.live.is_connected();
+    ctx.live
+        .send_or_start(Arc::clone(&ctx.shared), prompt, model)?;
+    Ok(reused)
 }
 
 #[tauri::command]
@@ -289,12 +292,13 @@ fn run_notepad_smoke_test(ctx: State<'_, AppCtx>) -> Result<SmokeTestResult, Str
 
 pub fn run() {
     let shared = SharedState::new();
+    let live = agent::LiveSessionManager::new();
     let shared_for_hooks = Arc::clone(&shared);
     let shared_for_setup = Arc::clone(&shared);
 
     tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-        .manage(AppCtx { shared })
+        .manage(AppCtx { shared, live })
         .setup(move |app| {
             shared_for_setup.set_app_handle(app.handle().clone());
             safety::spawn_safety_hooks(shared_for_hooks);
