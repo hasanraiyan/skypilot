@@ -219,6 +219,21 @@ fn list_speakers() -> Vec<String> {
 }
 
 #[tauri::command]
+async fn test_microphone(
+    app: tauri::AppHandle,
+    mic_name: Option<String>,
+) -> Result<audio::MicTestResult, String> {
+    use tauri::Emitter;
+    tokio::task::spawn_blocking(move || {
+        audio::test_microphone(mic_name, |rms| {
+            let _ = app.emit("skypilot://mic-level", rms);
+        })
+    })
+    .await
+    .map_err(|_| "Mic test task panicked".to_string())?
+}
+
+#[tauri::command]
 fn set_mic_muted(ctx: State<'_, AppCtx>, muted: bool) -> StateSnapshot {
     ctx.shared.set_mic_muted(muted);
     ctx.shared.snapshot()
@@ -407,6 +422,7 @@ pub fn run() {
             clear_traces,
             list_mics,
             list_speakers,
+            test_microphone,
             set_mic_muted,
             run_agent_prompt,
             run_notepad_smoke_test

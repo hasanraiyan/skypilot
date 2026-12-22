@@ -314,6 +314,140 @@ fn resample_to_16k(mono: &[f32], in_rate: u32) -> Vec<f32> {
     out
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MicTestResult {
+    pub device_name: String,
+    pub sample_rate: u32,
+    pub callbacks: usize,
+    pub peak: f32,
+    pub avg_rms: f32,
+    pub verdict: String,
+}
+
+/// Records ~3 seconds from the chosen (or default) microphone, emitting live RMS levels
+/// so the UI can show a real-time green meter bar and diagnose quiet/muted headsets.
+pub fn test_microphone(
+    preferred_name: Option<String>,
+    mut on_level: impl FnMut(f32),
+) -> Result<MicTestResult, String> {
+    let host = cpal::default_host();
+    let chosen = preferred_name.as_deref().and_then(|target| {
+        if target.trim().is_empty() {
+            return None;
+        }
+        host.input_devices().ok().and_then(|mut devs| {
+            devs.find(|d| {
+                d.name()
+                    .map(|n| n == target || n.to_lowercase().contains(&target.to_lowercase()))
+                    .unwrap_or(false)
+            })
+        })
+    });
+    let device = chosen
+        .or_else(|| host.default_input_device())
+        .ok_or_else(|| "No microphone found.".to_string())?;
+    let device_name = device.name().unwrap_or_else(|_| "Unknown Mic".to_string());
+    let supported = device
+        .default_input_config()
+        .map_err(|e| format!("Mic config failed for '{device_name}': {e}"))?;
+
+    let sample_rate = supported.sample_rate().0;
+    let channels = supported.channels() as usize;
+    let config: StreamConfig = supported.clone().into();
+    let stats = Arc::new(Mutex::new((0usize, 0.0f32, 0.0f64, 0.0f32))); // (cb, peak, sum_sq, latest_rms)
+    let stats_cb = Arc::clone(&stats);
+    let err_fn = |_| {};
+
+    let record_mono = move |mono: Vec<f32>| {
+        if mono.is_empty() {
+            return;
+        }
+        let rms = rms_level(&mono);
+        let peak = mono.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+        let mut st = stats_cb.lock().unwrap();
+        st.0 += 1;
+        if peak > st.1 {
+            st.1 = peak;
+        }
+        st.2 += (rms as f64) * (rms as f64);
+        st.3 = rms;
+    };
+
+    let stream = match supported.sample_format() {
+        SampleFormat::F32 => {
+            let cb = record_mono;
+            device
+                .build_input_stream(
+                    &config,
+                    move |data: &[f32], _| {
+                        let mono: Vec<f32> = data
+                            .chunks(channels)
+                            .map(|f| f.iter().copied().sum::<f32>() / channels as f32)
+                            .collect();
+                        cb(mono);
+                    },
+                    err_fn,
+                    None,
+                )
+                .map_err(|e| format!("build_input_stream(f32) failed: {e}"))?
+        }
+        SampleFormat::I16 => {
+            let cb = record_mono;
+            device
+                .build_input_stream(
+                    &config,
+                    move |data: &[i16], _| {
+                        let mono: Vec<f32> = data
+                            .chunks(channels)
+                            .map(|f| {
+                                f.iter().map(|&s| s as f32 / 32768.0).sum::<f32>() / channels as f32
+                            })
+                            .collect();
+                        cb(mono);
+                    },
+                    err_fn,
+                    None,
+                )
+                .map_err(|e| format!("build_input_stream(i16) failed: {e}"))?
+        }
+        other => return Err(format!("Unsupported mic sample format: {other:?}")),
+    };
+
+    stream.play().map_err(|e| format!("Mic play failed: {e}"))?;
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_millis(3000) {
+        std::thread::sleep(Duration::from_millis(50));
+        let cur = stats.lock().map(|s| s.3).unwrap_or(0.0);
+        on_level(cur);
+    }
+    drop(stream);
+    on_level(0.0);
+
+    let st = stats.lock().unwrap();
+    let avg_rms = if st.0 > 0 {
+        (st.2 / st.0 as f64).sqrt() as f32
+    } else {
+        0.0
+    };
+    let verdict = if st.1 >= 0.05 {
+        "ok".to_string()
+    } else if st.1 >= 0.008 {
+        "quiet".to_string()
+    } else {
+        "silent".to_string()
+    };
+
+    Ok(MicTestResult {
+        device_name,
+        sample_rate,
+        callbacks: st.0,
+        peak: st.1,
+        avg_rms,
+        verdict,
+    })
+}
+
 /// Captures microphone audio (matching `preferred_name` if provided, otherwise default),
 /// resamples to 16 kHz mono, batches into 100 ms silence-gated chunks, shields against
 /// AI playback echo (`ai_speaking`), honors `mic_muted`, and emits `VadEvent` transitions.

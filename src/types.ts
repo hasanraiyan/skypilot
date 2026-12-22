@@ -76,3 +76,12 @@ export interface TraceSpan {
   status: "ok" | "error" | string;
   detail: string;
 }
+
+export interface MicTestResult {
+  deviceName: string;
+  sampleRate: number;
+  callbacks: number;
+  peak: number;
+  avgRms: number;
+  verdict: "ok" | "quiet" | "silent" | string;
+}

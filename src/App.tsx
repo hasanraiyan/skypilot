@@ -10,6 +10,7 @@ import {
 import { isRegistered, register, unregister } from "@tauri-apps/plugin-global-shortcut";
 import type {
   CaptureResult,
+  MicTestResult,
   SmokeTestResult,
   StateSnapshot,
   TraceSpan,
@@ -59,6 +60,9 @@ export default function App() {
   const [selectedSpeaker, setSelectedSpeaker] = useState<string>(
     () => window.localStorage.getItem("skypilot.speaker") || "",
   );
+  const [micLevel, setMicLevel] = useState(0);
+  const [micTesting, setMicTesting] = useState(false);
+  const [micResult, setMicResult] = useState<MicTestResult | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [hotkeyLabel, setHotkeyLabel] = useState("Ctrl+Shift+Space");
@@ -178,6 +182,9 @@ export default function App() {
     const unlistenPromise = listen<StateSnapshot>("skypilot://state", (ev) => {
       setState(ev.payload);
     });
+    const unlistenMicPromise = listen<number>("skypilot://mic-level", (ev) => {
+      setMicLevel(ev.payload);
+    });
 
     // Ctrl+, toggles settings/tools drawer cleanly (no extra buttons on the pill!)
     const onKeyDown = (e: KeyboardEvent) => {
@@ -236,6 +243,7 @@ export default function App() {
       clearCollapseTimer();
       window.removeEventListener("keydown", onKeyDown);
       unlistenPromise.then((fn) => fn());
+      unlistenMicPromise.then((fn) => fn());
       if (boundHotkey) unregister(boundHotkey).catch(() => {});
     };
   }, [clearCollapseTimer, resizeForMode]);
@@ -314,6 +322,24 @@ export default function App() {
       setError(String(e));
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleTestMic = async () => {
+    setError(null);
+    setMicResult(null);
+    setMicTesting(true);
+    setMicLevel(0);
+    try {
+      const res = await invoke<MicTestResult>("test_microphone", {
+        micName: selectedMic || null,
+      });
+      setMicResult(res);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setMicTesting(false);
+      setMicLevel(0);
     }
   };
 
@@ -433,6 +459,32 @@ export default function App() {
                     </option>
                   ))}
                 </select>
+                <div className="row" style={{ alignItems: "center" }}>
+                  <button className="btn btn-xs" disabled={micTesting} onClick={handleTestMic}>
+                    {micTesting ? "Listening (3s)…" : "Test Mic (3s)"}
+                  </button>
+                  <div className="wf-track" style={{ flex: 1, height: 7 }}>
+                    <div
+                      className="wf-bar"
+                      style={{
+                        width: `${Math.min(100, micLevel * 800)}%`,
+                        background: micLevel >= 0.006 ? "#10b981" : "#94a3b8",
+                        transition: "width 60ms linear",
+                      }}
+                    />
+                  </div>
+                </div>
+                {micResult && (
+                  <div
+                    className={`verify-badge ${micResult.verdict === "ok" ? "ok" : "warn"}`}
+                  >
+                    {micResult.verdict === "ok"
+                      ? `✓ Strong mic (${micResult.peak.toFixed(3)} peak)`
+                      : micResult.verdict === "quiet"
+                        ? `⚠ Quiet (${micResult.peak.toFixed(3)} peak) — turn Windows mic volume to 100%`
+                        : `✕ Silent (${micResult.peak.toFixed(4)} peak) — check headset mute / Sound Input level`}
+                  </div>
+                )}
                 <select
                   className="input-field"
                   value={selectedSpeaker}
