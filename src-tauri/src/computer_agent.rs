@@ -1,6 +1,6 @@
 use crate::{
-    capture, credentials, input, overlay, privacy, session_recorder, state::SharedState,
-    vision_policy, windows_api,
+    capture, credentials, input, loop_guard, overlay, privacy, session_recorder,
+    state::SharedState, vision_policy, windows_api,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -19,10 +19,13 @@ pub struct TaskProgress {
 const MODEL_CHAIN: &[&str] = &[
     "gemini-2.5-flash",
     "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3-flash-preview",
     "gemini-4-hydrogen",
     "gemini-4-helium",
 ];
-const MODEL_COOLDOWN: Duration = Duration::from_secs(60);
+const COOLDOWN_503: Duration = Duration::from_secs(20);
+const COOLDOWN_429: Duration = Duration::from_secs(60);
 const DEFAULT_MAX_STEPS: usize = 40;
 
 fn system_prompt() -> &'static str {
@@ -199,6 +202,7 @@ pub async fn run_computer_task(
     let mut history: Vec<String> = Vec::new();
     let mut prev_seq: u64 = 0;
     let mut cooldowns: HashMap<&'static str, Instant> = HashMap::new();
+    let mut loop_breaker = loop_guard::LoopGuard::new();
 
     struct FxActiveGuard<'a>(&'a SharedState);
     impl<'a> Drop for FxActiveGuard<'a> {
@@ -283,10 +287,19 @@ pub async fn run_computer_task(
                     break;
                 }
                 Err(e) => {
-                    if e.contains("429") || e.contains("503") || e.contains("timed out") || e.contains("request failed") {
-                        cooldowns.insert(model, Instant::now() + MODEL_COOLDOWN);
+                    let cd = if e.contains("429") {
+                        Some(COOLDOWN_429)
+                    } else if e.contains("503") || e.contains("timed out") || e.contains("request failed") {
+                        Some(COOLDOWN_503)
+                    } else {
+                        None
+                    };
+                    if let Some(d) = cd {
+                        cooldowns.insert(model, Instant::now() + d);
+                        shared.log("warn", format!("ComputerAgent {model} failed ({}s cooldown): {}", d.as_secs(), e.chars().take(110).collect::<String>()));
+                    } else {
+                        shared.log("warn", format!("ComputerAgent {model} failed: {}", e.chars().take(110).collect::<String>()));
                     }
-                    shared.log("warn", format!("ComputerAgent {model} failed (60s cooldown): {}", e.chars().take(120).collect::<String>()));
                     errors.push(e);
                 }
             }
@@ -302,6 +315,14 @@ pub async fn run_computer_task(
         let latency_ms = t0.elapsed().as_millis();
         let kind = action.get("action").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
         let reason = action.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+        if kind != "done" && kind != "fail" && kind != "wait" {
+            if let Some(warn) = loop_breaker.check_and_record(&kind, &action) {
+                shared.log("warn", format!("CU[{step}] loop blocked: {kind}"));
+                recorder.record_event("cu.loop_blocked", json!({ "step": step, "action": action }));
+                history.push(format!("step {step}: BLOCKED — {warn} Do NOT press the same key/hotkey again; use a different approach (e.g. Win+R to launch apps, taskbar click to switch windows)."));
+                continue;
+            }
+        }
         set_prog("running", step, format!("{kind}: {reason}"), None);
         shared.log("info", format!("CU[{step}] [{used_model}] ({latency_ms}ms) → {kind} {action}"));
         recorder.record_event("cu.action", json!({ "step": step, "model": used_model, "latencyMs": latency_ms, "action": action }));
