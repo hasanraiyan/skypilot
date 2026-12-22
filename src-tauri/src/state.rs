@@ -60,6 +60,8 @@ pub struct SharedState {
     status_code: AtomicU8,
     /// Fast lock-free flag checked before every injected input event.
     pub cancel_requested: AtomicBool,
+    /// True only while SkyPilot is physically injecting mouse/keyboard events.
+    pub injecting_input: AtomicBool,
     inner: Mutex<InnerState>,
 }
 
@@ -68,6 +70,7 @@ impl SharedState {
         Arc::new(Self {
             status_code: AtomicU8::new(SessionStatus::Idle as u8),
             cancel_requested: AtomicBool::new(false),
+            injecting_input: AtomicBool::new(false),
             inner: Mutex::new(InnerState {
                 reason: None,
                 last_capture_ms: None,

@@ -137,6 +137,9 @@ pub fn paste_text(state: &SharedState, text: &str) -> Result<usize, String> {
     };
 
     let res: Result<(), String> = (|| {
+        state
+            .injecting_input
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         send_single(ctrl_down)?;
         send_single(v_down)?;
         thread::sleep(Duration::from_millis(25));
@@ -144,6 +147,9 @@ pub fn paste_text(state: &SharedState, text: &str) -> Result<usize, String> {
         send_single(ctrl_up)?;
         Ok(())
     })();
+    state
+        .injecting_input
+        .store(false, std::sync::atomic::Ordering::SeqCst);
 
     // Give target app a moment to read the clipboard before restoring previous contents.
     thread::sleep(Duration::from_millis(120));
@@ -281,23 +287,31 @@ pub fn smooth_move_to(state: &SharedState, target_x: i32, target_y: i32, duratio
     let dx = (target_x - start.x) as f64;
     let dy = (target_y - start.y) as f64;
 
-    for i in 1..=steps {
-        if !state.is_active() {
-            return Err("Mouse motion interrupted (user takeover or stop).".to_string());
+    state
+        .injecting_input
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let res = (|| -> Result<(), String> {
+        for i in 1..=steps {
+            if !state.is_active() {
+                return Err("Mouse motion interrupted (user takeover or stop).".to_string());
+            }
+            let t = i as f64 / steps as f64;
+            let eased = if t < 0.5 {
+                4.0 * t * t * t
+            } else {
+                1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
+            };
+            let cx = (start.x as f64 + dx * eased).round() as i32;
+            let cy = (start.y as f64 + dy * eased).round() as i32;
+            send_move_abs(cx, cy, vx, vy, vw, vh)?;
+            thread::sleep(step_delay);
         }
-        let t = i as f64 / steps as f64;
-        // Smooth ease-in-out cubic
-        let eased = if t < 0.5 {
-            4.0 * t * t * t
-        } else {
-            1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
-        };
-        let cx = (start.x as f64 + dx * eased).round() as i32;
-        let cy = (start.y as f64 + dy * eased).round() as i32;
-        send_move_abs(cx, cy, vx, vy, vw, vh)?;
-        thread::sleep(step_delay);
-    }
-    Ok(())
+        Ok(())
+    })();
+    state
+        .injecting_input
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    res
 }
 
 /// Multi-monitor & DPI-aware smooth move + left click (Skydive-style visible cursor motion).

@@ -447,6 +447,14 @@ async fn run_persistent_loop(
                         break;
                     }
                     LiveCmd::SendText(text) => {
+                        // Resume Active automatically when the user issues a new command
+                        if shared.status() != SessionStatus::Active {
+                            shared.transition(
+                                SessionStatus::Active,
+                                Some("Resumed for user command".to_string()),
+                                None,
+                            );
+                        }
                         if !setup_ready {
                             pending_prompts.push(text);
                         } else {
@@ -487,6 +495,11 @@ async fn run_persistent_loop(
                         let reason = frame
                             .map(|f| format!("Closed ({}): {}", f.code, f.reason))
                             .unwrap_or_else(|| "Gemini Live closed connection".to_string());
+                        if reason.contains("1008") || reason.contains("already connected") {
+                            if let Ok(mut g) = manager.resumption_handle.lock() {
+                                *g = None;
+                            }
+                        }
                         shared.log("warn", reason);
                         break;
                     }

@@ -44,7 +44,9 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
                             }
                         }
                         *last = Some(now);
-                    } else if rt.state.is_active() {
+                    } else if rt.state.is_active()
+                        && rt.state.injecting_input.load(std::sync::atomic::Ordering::SeqCst)
+                    {
                         rt.state.transition(
                             SessionStatus::Paused,
                             Some("User keyboard input detected".to_string()),
@@ -66,7 +68,9 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
             let is_injected = (ms.flags & LLMHF_INJECTED) != 0;
             if !is_injected {
                 if let Some(rt) = HOOK_RT.get() {
-                    if rt.state.is_active() {
+                    if rt.state.is_active()
+                        && rt.state.injecting_input.load(std::sync::atomic::Ordering::SeqCst)
+                    {
                         let mut last = rt.last_mouse.lock().unwrap();
                         if let Some((lx, ly)) = *last {
                             let dx = (ms.pt.x - lx).abs();
