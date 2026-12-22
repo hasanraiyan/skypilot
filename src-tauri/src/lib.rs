@@ -6,6 +6,7 @@ mod input;
 mod policy;
 mod safety;
 mod state;
+mod telemetry;
 mod uia;
 mod windows_api;
 
@@ -25,6 +26,7 @@ use windows_api::WindowInfo;
 struct AppCtx {
     shared: Arc<SharedState>,
     live: Arc<agent::LiveSessionManager>,
+    tel: Arc<telemetry::Telemetry>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -196,6 +198,16 @@ fn save_gemini_api_key(ctx: State<'_, AppCtx>, api_key: String) -> Result<(), St
 }
 
 #[tauri::command]
+fn get_traces(ctx: State<'_, AppCtx>) -> Vec<telemetry::TraceSpan> {
+    ctx.tel.list()
+}
+
+#[tauri::command]
+fn clear_traces(ctx: State<'_, AppCtx>) {
+    ctx.tel.clear();
+}
+
+#[tauri::command]
 fn run_agent_prompt(
     ctx: State<'_, AppCtx>,
     prompt: Option<String>,
@@ -204,7 +216,7 @@ fn run_agent_prompt(
     let model = model_id.unwrap_or_else(|| "gemini-4-live".to_string());
     let reused = ctx.live.is_connected();
     ctx.live
-        .send_or_start(Arc::clone(&ctx.shared), prompt, model)?;
+        .send_or_start(Arc::clone(&ctx.shared), Arc::clone(&ctx.tel), prompt, model)?;
     Ok(reused)
 }
 
@@ -293,12 +305,13 @@ fn run_notepad_smoke_test(ctx: State<'_, AppCtx>) -> Result<SmokeTestResult, Str
 pub fn run() {
     let shared = SharedState::new();
     let live = agent::LiveSessionManager::new();
+    let tel = telemetry::Telemetry::new();
     let shared_for_hooks = Arc::clone(&shared);
     let shared_for_setup = Arc::clone(&shared);
 
     tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-        .manage(AppCtx { shared, live })
+        .manage(AppCtx { shared, live, tel })
         .setup(move |app| {
             shared_for_setup.set_app_handle(app.handle().clone());
             safety::spawn_safety_hooks(shared_for_hooks);
@@ -362,6 +375,8 @@ pub fn run() {
             has_gemini_api_key,
             save_gemini_api_key,
             delete_gemini_api_key,
+            get_traces,
+            clear_traces,
             run_agent_prompt,
             run_notepad_smoke_test
         ])

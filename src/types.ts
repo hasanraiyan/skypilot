@@ -62,3 +62,14 @@ export interface UiaSnapshot {
   truncated: boolean;
   elements: UiaElementInfo[];
 }
+
+export interface TraceSpan {
+  traceId: string;
+  spanId: string;
+  parentSpanId: string | null;
+  name: string;
+  startMs: number;
+  durationMs: number;
+  status: "ok" | "error" | string;
+  detail: string;
+}

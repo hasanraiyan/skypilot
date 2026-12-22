@@ -1,4 +1,4 @@
-use crate::{audio, capture, credentials, input, policy, state, uia, windows_api};
+use crate::{audio, capture, credentials, input, policy, state, telemetry, uia, windows_api};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use state::{SessionStatus, SharedState};
@@ -49,6 +49,7 @@ impl LiveSessionManager {
     pub fn send_or_start(
         self: &Arc<Self>,
         shared: Arc<SharedState>,
+        tel: Arc<telemetry::Telemetry>,
         prompt: Option<String>,
         model_id: String,
     ) -> Result<(), String> {
@@ -82,7 +83,7 @@ impl LiveSessionManager {
 
         tauri::async_runtime::spawn(async move {
             let res =
-                run_persistent_loop(Arc::clone(&manager), Arc::clone(&shared), api_key, model_id, resume, cmd_rx)
+                run_persistent_loop(Arc::clone(&manager), Arc::clone(&shared), tel, api_key, model_id, resume, cmd_rx)
                     .await;
             if let Err(e) = res {
                 shared.log("stop", e);
@@ -355,11 +356,15 @@ fn execute_tool(state: &SharedState, name: &str, args: &Value) -> (Value, Option
 async fn run_persistent_loop(
     manager: Arc<LiveSessionManager>,
     shared: Arc<SharedState>,
+    tel: Arc<telemetry::Telemetry>,
     api_key: String,
     model_id: String,
     resume_handle: Option<String>,
     mut cmd_rx: mpsc::UnboundedReceiver<LiveCmd>,
 ) -> Result<(), String> {
+    let trace_id = telemetry::Telemetry::new_trace_id();
+    let hs_start_ms = telemetry::now_ms();
+    let hs_timer = Instant::now();
     shared.transition(SessionStatus::Active, Some("Connecting to Gemini Live".to_string()), None);
 
     let url = format!(
@@ -525,6 +530,16 @@ async fn run_persistent_loop(
                 if payload.get("setupComplete").is_some() && !setup_ready {
                     setup_ready = true;
                     last_activity = Instant::now();
+                    tel.record(telemetry::TraceSpan {
+                        trace_id: trace_id.clone(),
+                        span_id: telemetry::Telemetry::new_span_id(),
+                        parent_span_id: None,
+                        name: "gemini.handshake".to_string(),
+                        start_ms: hs_start_ms,
+                        duration_ms: hs_timer.elapsed().as_secs_f64() * 1000.0,
+                        status: "ok".to_string(),
+                        detail: format!("model={model_id} (mic+speaker ON)"),
+                    });
                     shared.log("ok", format!("Persistent Gemini Live ready ({model_id}, mic+speaker ON)"));
                     for queued in pending_prompts.drain(..) {
                         let msg = json!({
@@ -548,7 +563,29 @@ async fn run_persistent_loop(
                             let name = call.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
                             let args = call.get("args").cloned().unwrap_or_else(|| json!({}));
                             shared.log("info", format!("Agent → {name}"));
+                            let span_start = telemetry::now_ms();
+                            let span_timer = Instant::now();
                             let (result, img) = execute_tool(&shared, &name, &args);
+                            let ok = result.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                            let detail = if ok {
+                                "ok".to_string()
+                            } else {
+                                result
+                                    .get("error")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("failed")
+                                    .to_string()
+                            };
+                            tel.record(telemetry::TraceSpan {
+                                trace_id: trace_id.clone(),
+                                span_id: telemetry::Telemetry::new_span_id(),
+                                parent_span_id: None,
+                                name: format!("tool.{name}"),
+                                start_ms: span_start,
+                                duration_ms: span_timer.elapsed().as_secs_f64() * 1000.0,
+                                status: if ok { "ok".to_string() } else { "error".to_string() },
+                                detail,
+                            });
                             if let Some(b64) = img {
                                 if !b64.is_empty() {
                                     frames.push(b64);

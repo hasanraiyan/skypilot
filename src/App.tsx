@@ -12,6 +12,7 @@ import type {
   CaptureResult,
   SmokeTestResult,
   StateSnapshot,
+  TraceSpan,
   UiaSnapshot,
   WindowInfo,
 } from "./types";
@@ -22,7 +23,7 @@ const HOTKEY_CANDIDATES = [
   { accel: "Alt+Shift+Space", label: "Alt+Shift+Space" },
 ];
 
-type DrawerTab = "live" | "tools" | "windows" | "uia" | "log";
+type DrawerTab = "live" | "tools" | "windows" | "uia" | "trace" | "log";
 
 export default function App() {
   const [collapsed, setCollapsed] = useState(true);
@@ -43,6 +44,7 @@ export default function App() {
   const [capture, setCapture] = useState<CaptureResult | null>(null);
   const [verifyNote, setVerifyNote] = useState<{ ok: boolean; text: string } | null>(null);
   const [uiaSnap, setUiaSnap] = useState<UiaSnapshot | null>(null);
+  const [traces, setTraces] = useState<TraceSpan[]>([]);
   const [hasKey, setHasKey] = useState(false);
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [modelId, setModelId] = useState("gemini-4-live");
@@ -339,6 +341,15 @@ export default function App() {
               <button className={`tab ${tab === "uia" ? "active" : ""}`} onClick={() => setTab("uia")}>
                 UIA
               </button>
+              <button
+                className={`tab ${tab === "trace" ? "active" : ""}`}
+                onClick={() => {
+                  setTab("trace");
+                  invoke<TraceSpan[]>("get_traces").then(setTraces).catch(() => {});
+                }}
+              >
+                Trace
+              </button>
               <button className={`tab ${tab === "log" ? "active" : ""}`} onClick={() => setTab("log")}>
                 Log
               </button>
@@ -508,6 +519,55 @@ export default function App() {
                   ))}
                 </>
               ))}
+
+            {tab === "trace" && (
+              <>
+                <div className="row" style={{ justifyContent: "space-between", alignItems: "center" }}>
+                  <span className="meta">OTLP → localhost:4318 · {traces.length} spans</span>
+                  <div className="row">
+                    <button
+                      className="btn btn-xs"
+                      onClick={() => invoke<TraceSpan[]>("get_traces").then(setTraces).catch(() => {})}
+                    >
+                      Refresh
+                    </button>
+                    <button
+                      className="btn btn-xs"
+                      onClick={() => invoke("clear_traces").then(() => setTraces([])).catch(() => {})}
+                    >
+                      Clear
+                    </button>
+                  </div>
+                </div>
+                {traces.length === 0 ? (
+                  <div className="card">
+                    <div className="meta">
+                      No spans yet. Send a command to see the live waterfall (also exported to{" "}
+                      <strong>localhost:4318/v1/traces</strong> for Jaeger / Arize Phoenix / Langfuse).
+                    </div>
+                  </div>
+                ) : (
+                  (() => {
+                    const maxDur = Math.max(50, ...traces.map((t) => t.durationMs));
+                    return [...traces].reverse().map((s) => (
+                      <div key={s.spanId} className="wf-item" title={s.detail}>
+                        <div className="wf-top">
+                          <span>{s.name}</span>
+                          <span className="meta">{s.durationMs.toFixed(1)} ms</span>
+                        </div>
+                        <div className="wf-track">
+                          <div
+                            className={`wf-bar ${s.status === "ok" ? "" : "error"}`}
+                            style={{ width: `${Math.max(4, (s.durationMs / maxDur) * 100)}%` }}
+                          />
+                        </div>
+                        {s.status !== "ok" && <div className="meta">{s.detail}</div>}
+                      </div>
+                    ));
+                  })()
+                )}
+              </>
+            )}
 
             {tab === "log" &&
               [...state.logs].reverse().map((entry, idx) => (
