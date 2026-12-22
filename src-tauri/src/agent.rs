@@ -15,7 +15,7 @@ use tokio::sync::mpsc;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 use vision_policy::AdaptiveVisionController;
 
-const IDLE_TIMEOUT_SECS: u64 = 180;
+const IDLE_TIMEOUT_SECS: u64 = 90;
 const MAX_RECONNECTS: u32 = 3;
 const REPEAT_SUPPRESS_WINDOW: Duration = Duration::from_secs(12);
 
@@ -1029,8 +1029,9 @@ async fn run_persistent_loop(
 
             _ = idle_tick.tick() => {
                 let speaking_now = player.as_ref().map(|p| p.has_pending()).unwrap_or(false);
-                if !speaking_now && last_activity.elapsed() > Duration::from_secs(IDLE_TIMEOUT_SECS) {
-                    shared.log("info", "Closing idle Gemini Live session (3 min inactive)");
+                let working_now = active_bg_tasks.load(Ordering::SeqCst) > 0;
+                if !speaking_now && !working_now && last_activity.elapsed() > Duration::from_secs(IDLE_TIMEOUT_SECS) {
+                    shared.log("info", "Auto-stopped idle Gemini Live session (90s inactive) to save tokens");
                     break;
                 }
             }
