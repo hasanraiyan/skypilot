@@ -240,6 +240,30 @@ fn tool_declarations() -> Value {
     tool_registry::active_declarations()
 }
 
+fn compact_ui_context() -> Value {
+    let wins = windows_api::list_windows();
+    let active = wins
+        .iter()
+        .find(|w| w.is_active)
+        .map(|w| {
+            let title: String = w.title.chars().take(48).collect();
+            format!("{} | {}", w.process_name, title)
+        });
+    let open: Vec<String> = wins
+        .iter()
+        .take(6)
+        .map(|w| {
+            let mark = if w.is_active { "*" } else { "" };
+            let title: String = w.title.chars().take(28).collect();
+            format!("{}{mark}:{}", w.process_name.trim_end_matches(".exe"), title)
+        })
+        .collect();
+    json!({
+        "active": active,
+        "open": open,
+    })
+}
+
 fn compact_windows_list() -> String {
     windows_api::list_windows()
         .into_iter()
@@ -1271,6 +1295,17 @@ async fn run_persistent_loop(
                                 }
                             }
 
+                            if let Some(ref stream) = live_stream {
+                                let cur_seq = stream.current_seq();
+                                if cur_seq > last_sent_frame_seq {
+                                    last_sent_frame_seq = cur_seq;
+                                }
+                            }
+                            if let Some(obj) = result.as_object_mut() {
+                                if !obj.contains_key("ui") {
+                                    obj.insert("ui".to_string(), compact_ui_context());
+                                }
+                            }
                             recorder.record_event(
                                 "tool.result",
                                 json!({

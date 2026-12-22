@@ -269,10 +269,10 @@ fn compute_thumbnail(img: &RgbaImage) -> [u8; THUMB_LEN] {
 
 fn encode_jpeg_q72(img: &RgbaImage) -> Result<(Vec<u8>, f64), String> {
     let t0 = Instant::now();
-    // Nearest-neighbor downscale to 1024px gives sharper browser tabs/text while staying fast in debug and ~10-15ms in release.
+    // Triangle filter downscale to 1024px gives smooth, legible small text without Nearest-neighbor jaggedness.
     let preview = if img.width() > 1024 {
         let new_h = ((img.height() as f64) * (1024.0 / img.width() as f64)).round() as u32;
-        image::imageops::resize(img, 1024, new_h, FilterType::Nearest)
+        image::imageops::resize(img, 1024, new_h, FilterType::Triangle)
     } else {
         img.clone()
     };
