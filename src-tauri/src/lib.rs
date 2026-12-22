@@ -1,6 +1,8 @@
+mod agent;
 mod capture;
 mod credentials;
 mod input;
+mod policy;
 mod safety;
 mod state;
 mod uia;
@@ -191,6 +193,18 @@ fn save_gemini_api_key(ctx: State<'_, AppCtx>, api_key: String) -> Result<(), St
 }
 
 #[tauri::command]
+async fn run_agent_prompt(
+    app: tauri::AppHandle,
+    ctx: State<'_, AppCtx>,
+    prompt: String,
+    model_id: Option<String>,
+) -> Result<String, String> {
+    let shared = Arc::clone(&ctx.shared);
+    let model = model_id.unwrap_or_else(|| "gemini-live-1".to_string());
+    agent::run_prompt_session(app, shared, prompt, model).await
+}
+
+#[tauri::command]
 fn delete_gemini_api_key(ctx: State<'_, AppCtx>) -> Result<(), String> {
     credentials::delete_api_key()?;
     ctx.shared
@@ -343,6 +357,7 @@ pub fn run() {
             has_gemini_api_key,
             save_gemini_api_key,
             delete_gemini_api_key,
+            run_agent_prompt,
             run_notepad_smoke_test
         ])
         .run(tauri::generate_context!())

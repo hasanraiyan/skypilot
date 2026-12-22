@@ -42,6 +42,28 @@ pub fn save_api_key(api_key: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Reads the stored Gemini Live API key strictly inside Rust (never exposed over IPC or logs).
+pub(crate) fn read_api_key() -> Option<String> {
+    let target = to_wide(TARGET_NAME);
+    unsafe {
+        let mut pcred: *mut CREDENTIALW = null_mut();
+        if CredReadW(PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, 0, &mut pcred).is_ok() {
+            if pcred.is_null() {
+                return None;
+            }
+            let cred = &*pcred;
+            let bytes = std::slice::from_raw_parts(
+                cred.CredentialBlob,
+                cred.CredentialBlobSize as usize,
+            );
+            let secret = String::from_utf8(bytes.to_vec()).ok();
+            CredFree(pcred as *const _);
+            return secret;
+        }
+    }
+    None
+}
+
 /// Returns whether a Gemini Live API key is stored (without exposing the secret to the frontend).
 pub fn has_api_key() -> bool {
     let target = to_wide(TARGET_NAME);
