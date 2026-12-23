@@ -17,10 +17,10 @@ pub struct TaskProgress {
 }
 
 const MODEL_CHAIN: &[&str] = &[
+    "gemini-3-flash-preview",
     "gemini-3.5-flash-lite",
     "gemini-2.5-flash",
     "gemini-3.1-flash-lite",
-    "gemini-3-flash-preview",
     "gemini-4-hydrogen",
     "gemini-4-helium",
 ];
@@ -52,8 +52,9 @@ fn system_prompt() -> &'static str {
      4. For desktop/file icons, always use clicks:2 in a single click action. \
      5. After launching an app (e.g. Win+R then type with submit:true, or double-clicking a desktop icon), wait ~1000ms for the window to appear before clicking or switching windows. \
      6. Use exact browser shortcuts (ctrl+l = address bar, ctrl+t = new tab, ctrl+shift+n = incognito). NEVER press ctrl+shift+o (that opens Bookmarks!). If the target website or search results are already visible in the screenshot or ACTIVE_WINDOW, DO NOT open a new tab or search again — click the video/result thumbnail directly. \
-     7. Verify the result in the NEXT screenshot before returning done. \
-     8. Stop and return done as soon as the goal is visibly achieved."
+     7. After typing a URL or search query with submit:true, DO NOT re-type it or re-click the search box while the page is loading. If an autocomplete dropdown covers search results, press escape once (or click neutral empty space). When results are visible, click the large LEFT thumbnail image directly. \
+     8. Verify the result in the NEXT screenshot before returning done. \
+     9. Stop and return done as soon as the goal is visibly achieved."
 }
 
 fn active_window_label() -> String {
