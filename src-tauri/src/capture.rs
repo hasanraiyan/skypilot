@@ -269,16 +269,16 @@ fn compute_thumbnail(img: &RgbaImage) -> [u8; THUMB_LEN] {
 
 fn encode_jpeg_q72(img: &RgbaImage) -> Result<(Vec<u8>, f64), String> {
     let t0 = Instant::now();
-    // Triangle filter downscale to 1024px gives smooth, legible small text without Nearest-neighbor jaggedness.
-    let preview = if img.width() > 1024 {
-        let new_h = ((img.height() as f64) * (1024.0 / img.width() as f64)).round() as u32;
-        image::imageops::resize(img, 1024, new_h, FilterType::Triangle)
+    // Triangle filter downscale to 896px lowers image tokens & upload latency while keeping UI text crisp.
+    let preview = if img.width() > 896 {
+        let new_h = ((img.height() as f64) * (896.0 / img.width() as f64)).round() as u32;
+        image::imageops::resize(img, 896, new_h, FilterType::Triangle)
     } else {
         img.clone()
     };
     let rgb = image::DynamicImage::ImageRgba8(preview).to_rgb8();
-    let mut out = Vec::with_capacity(64 * 1024);
-    let mut enc = JpegEncoder::new_with_quality(&mut out, 72);
+    let mut out = Vec::with_capacity(48 * 1024);
+    let mut enc = JpegEncoder::new_with_quality(&mut out, 68);
     enc.encode_image(&rgb)
         .map_err(|e| format!("JPEG encode failed: {e}"))?;
     Ok((out, t0.elapsed().as_secs_f64() * 1000.0))

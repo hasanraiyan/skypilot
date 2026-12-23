@@ -125,7 +125,7 @@ fn record_action_feedback(
 fn compact_windows_text() -> String {
     windows_api::list_windows()
         .into_iter()
-        .take(12)
+        .take(8)
         .map(|w| {
             let star = if w.is_active { "*" } else { "" };
             let st = if w.is_minimized {
@@ -135,7 +135,7 @@ fn compact_windows_text() -> String {
             } else {
                 ""
             };
-            let title: String = w.title.chars().take(42).collect();
+            let title: String = w.title.chars().take(32).collect();
             format!("hwnd={} {}{star}{st}: {}", w.hwnd, w.process_name, title)
         })
         .collect::<Vec<_>>()
@@ -176,8 +176,12 @@ async fn call_grounder_model(
     let hist_text = if history.is_empty() {
         "none yet".to_string()
     } else {
-        let start = history.len().saturating_sub(12);
-        history[start..].join("\n")
+        let start = history.len().saturating_sub(6);
+        history[start..]
+            .iter()
+            .map(|s| s.chars().take(160).collect::<String>())
+            .collect::<Vec<_>>()
+            .join("\n")
     };
     let user_ctx = credentials::read_user_context();
     let active_now = active_window_label();
