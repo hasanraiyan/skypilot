@@ -438,6 +438,13 @@ impl LiveScreenStream {
             .unwrap_or(0)
     }
 
+    /// Requests a genuinely NEW frame captured *after right now* (`current_seq()`),
+    /// ignoring any frame encoded earlier during a sleep/animation window.
+    pub fn capture_fresh(&self, timeout: Duration) -> Option<LiveFrame> {
+        let min_seq = self.current_seq();
+        self.wait_for_newer(min_seq, timeout)
+    }
+
     /// Requests a genuinely NEW frame captured after `prev_seq` and waits up to `timeout`.
     /// Prevents returning stale pre-action screenshots after minimize/click/navigation!
     pub fn wait_for_newer(&self, prev_seq: u64, timeout: Duration) -> Option<LiveFrame> {
