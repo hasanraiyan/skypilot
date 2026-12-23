@@ -494,11 +494,46 @@ pub fn run() {
             list_speakers,
             test_microphone,
             set_mic_muted,
+            set_capture_visibility,
             run_agent_prompt,
             run_notepad_smoke_test
         ])
         .run(tauri::generate_context!())
         .expect("error while running SkyPilot");
+}
+
+#[tauri::command]
+fn set_capture_visibility(
+    app: tauri::AppHandle,
+    state: tauri::State<'_, SharedState>,
+    visible: bool,
+) -> Result<bool, String> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    };
+    let affinity = if visible { WDA_NONE } else { WDA_EXCLUDEFROMCAPTURE };
+    let mut updated = 0usize;
+    for label in ["main", "overlay"] {
+        if let Some(win) = app.get_webview_window(label) {
+            if let Ok(hwnd) = win.hwnd() {
+                let ok = unsafe { SetWindowDisplayAffinity(HWND(hwnd.0), affinity).is_ok() };
+                if ok {
+                    updated += 1;
+                }
+            }
+        }
+    }
+    if updated == 0 {
+        return Err("Could not update window capture affinity.".to_string());
+    }
+    let msg = if visible {
+        "Screen recording visibility ON (pill & FX visible in recordings)"
+    } else {
+        "Screen recording visibility OFF (WDA_EXCLUDEFROMCAPTURE)"
+    };
+    state.log("info", msg);
+    Ok(visible)
 }
 
 fn toggle_main_window(app: &tauri::AppHandle) {

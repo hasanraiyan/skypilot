@@ -35,6 +35,7 @@ export default function App() {
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [modelId, setModelId] = useState("gemini-4-live");
   const [liveScreen, setLiveScreen] = useState(true);
+  const [showInRecording, setShowInRecording] = useState(false);
   const [mics, setMics] = useState<string[]>([]);
   const [speakers, setSpeakers] = useState<string[]>([]);
   const [selectedMic, setSelectedMic] = useState<string>(
@@ -51,7 +52,7 @@ export default function App() {
 
   const PILL_W = 448;
   const PILL_H = 68;
-  const PANEL_H = 448;
+  const PANEL_H = 496;
 
   const resizeForMode = useCallback(async (mode: "pill" | "panel", dockTop = false) => {
     try {
@@ -424,6 +425,24 @@ export default function App() {
                       .then(setState)
                       .catch(() => {})
                   }
+                />
+                <span className="oneui-switch" />
+              </label>
+
+              <label className="oneui-toggle-row">
+                <div className="oneui-toggle-text">
+                  <span>Show in screen recordings</span>
+                  <small>Reveal pill &amp; FX in OBS / Snipping Tool</small>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={showInRecording}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    invoke<boolean>("set_capture_visibility", { visible: next })
+                      .then(setShowInRecording)
+                      .catch((err) => setError(String(err)));
+                  }}
                 />
                 <span className="oneui-switch" />
               </label>
