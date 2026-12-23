@@ -15,6 +15,7 @@ mod state;
 mod telemetry;
 mod tool_registry;
 mod uia;
+mod video_mf;
 mod vision_policy;
 mod visual_designer;
 mod windows_api;

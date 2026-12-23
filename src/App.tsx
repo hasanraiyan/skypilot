@@ -723,7 +723,7 @@ export default function App() {
               <label className="oneui-toggle-row">
                 <div className="oneui-toggle-text">
                   <span>Record session video (MP4)</span>
-                  <small>Opt-in · unmasked desktop capture via ffmpeg</small>
+                  <small>Opt-in · native Windows Media Foundation</small>
                 </div>
                 <input
                   type="checkbox"

@@ -1,3 +1,4 @@
+use crate::video_mf::MfRecorder;
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use serde::Serialize;
@@ -5,10 +6,9 @@ use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -27,13 +27,13 @@ pub struct SessionSummary {
 ///     events.jsonl   — chronological timeline of every prompt, tool(args+result),
 ///                      vision frame metadata, token usage, loop warnings, and AI speech
 ///     frames\*.jpg   — exact image bytes sent to Gemini Live
-///     session.mp4    — smooth live desktop recording (when ffmpeg is installed)
+///     session.mp4    — smooth native H.264 desktop recording (Windows Media Foundation, zero ffmpeg)
 pub struct SessionRecorder {
     dir: Option<PathBuf>,
     frames_dir: Option<PathBuf>,
     seq: AtomicU64,
     frame_seq: AtomicU64,
-    video_child: Mutex<Option<Child>>,
+    video_recorder: Mutex<Option<MfRecorder>>,
 }
 
 const MAX_SAVED_SESSIONS: usize = 25;
@@ -96,7 +96,7 @@ impl SessionRecorder {
             frames_dir,
             seq: AtomicU64::new(0),
             frame_seq: AtomicU64::new(0),
-            video_child: Mutex::new(None),
+            video_recorder: Mutex::new(None),
         };
         // Opt-in desktop video recording (default OFF to avoid silently capturing unmasked passwords).
         if is_video_recording_enabled() {
@@ -114,78 +114,32 @@ impl SessionRecorder {
             frames_dir: Some(frames_dir),
             seq: AtomicU64::new(0),
             frame_seq: AtomicU64::new(0),
-            video_child: Mutex::new(None),
+            video_recorder: Mutex::new(None),
         }
     }
 
     fn start_video(&self) {
         let Some(ref dir) = self.dir else { return };
-        let Some(ffmpeg) = find_ffmpeg() else {
-            self.record_event("video.skipped", json!({ "reason": "ffmpeg not found" }));
-            return;
-        };
         let out_path = dir.join("session.mp4");
-        let mut cmd = Command::new(&ffmpeg);
-        cmd.args([
-            "-y",
-            "-loglevel", "error",
-            "-f", "gdigrab",
-            "-framerate", "15",
-            "-draw_mouse", "1",
-            "-i", "desktop",
-            "-vf", "scale=1280:-2",
-            "-c:v", "libx264",
-            "-preset", "ultrafast",
-            "-crf", "28",
-            "-pix_fmt", "yuv420p",
-            "-movflags", "+faststart",
-        ])
-        .arg(&out_path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-
-        match cmd.spawn() {
-            Ok(child) => {
-                if let Ok(mut g) = self.video_child.lock() {
-                    *g = Some(child);
+        match MfRecorder::start(out_path) {
+            Ok(mf) => {
+                if let Ok(mut g) = self.video_recorder.lock() {
+                    *g = Some(mf);
                 }
-                self.record_event("video.start", json!({ "file": "session.mp4", "fps": 15 }));
+                self.record_event("video.start", json!({ "file": "session.mp4", "backend": "media_foundation", "fps": 15 }));
             }
             Err(e) => {
-                self.record_event("video.error", json!({ "error": e.to_string() }));
+                self.record_event("video.error", json!({ "backend": "media_foundation", "error": e }));
             }
         }
     }
 
     pub fn stop_video(&self) {
-        let child_opt = self.video_child.lock().ok().and_then(|mut g| g.take());
-        let Some(mut child) = child_opt else { return };
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(b"q\n");
-            let _ = stdin.flush();
+        let rec_opt = self.video_recorder.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut mf) = rec_opt {
+            mf.stop();
+            self.record_event("video.stop", json!({ "file": "session.mp4", "backend": "media_foundation" }));
         }
-        // Give ffmpeg up to ~2.5s to flush MP4 moov atom cleanly.
-        for _ in 0..25 {
-            match child.try_wait() {
-                Ok(Some(_)) => {
-                    self.record_event("video.stop", json!({ "file": "session.mp4" }));
-                    return;
-                }
-                Ok(None) => std::thread::sleep(Duration::from_millis(100)),
-                Err(_) => break,
-            }
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-        self.record_event("video.stop", json!({ "file": "session.mp4", "forced": true }));
     }
 
     pub fn dir_display(&self) -> Option<String> {
@@ -289,45 +243,6 @@ pub fn list_sessions(limit: usize) -> Vec<SessionSummary> {
     items.sort_by(|a, b| b.started_ms.cmp(&a.started_ms));
     items.truncate(limit);
     items
-}
-
-fn find_ffmpeg() -> Option<PathBuf> {
-    let mut probe = Command::new("ffmpeg");
-    probe
-        .arg("-version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        probe.creation_flags(CREATE_NO_WINDOW);
-    }
-    if let Ok(status) = probe.status() {
-        if status.success() {
-            return Some(PathBuf::from("ffmpeg"));
-        }
-    }
-    // Check common WinGet Gyan.FFmpeg install location (useful before PATH refreshes).
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        let pkg_root = PathBuf::from(local).join("Microsoft").join("WinGet").join("Packages");
-        if let Ok(entries) = fs::read_dir(&pkg_root) {
-            for e in entries.flatten() {
-                let name = e.file_name().to_string_lossy().to_string();
-                if name.starts_with("Gyan.FFmpeg") {
-                    if let Ok(subs) = fs::read_dir(e.path()) {
-                        for sub in subs.flatten() {
-                            let cand = sub.path().join("bin").join("ffmpeg.exe");
-                            if cand.is_file() {
-                                return Some(cand);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    None
 }
 
 fn sessions_root() -> Option<PathBuf> {
