@@ -356,7 +356,13 @@ impl LiveScreenStream {
                         && last_encoded.elapsed() >= Duration::from_millis(320));
 
                 if should_poll {
-                    if let Ok(frame) = frame_pool.TryGetNextFrame() {
+                    // Drain the WGC FIFO ring buffer completely so we ALWAYS encode the
+                    // genuinely newest frame on screen — never a stale buffered frame!
+                    let mut latest_wgc = None;
+                    while let Ok(f) = frame_pool.TryGetNextFrame() {
+                        latest_wgc = Some(f);
+                    }
+                    if let Some(frame) = latest_wgc {
                         if let Ok(surface) = frame.Surface() {
                             if let Ok(access) = surface.cast::<IDirect3DDxgiInterfaceAccess>() {
                                 if let Ok(tex) = unsafe { access.GetInterface::<ID3D11Texture2D>() } {
