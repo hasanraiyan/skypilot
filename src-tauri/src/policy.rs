@@ -1,4 +1,72 @@
 use crate::state::SharedState;
+use std::collections::HashSet;
+use std::sync::OnceLock;
+
+const BLOCKED_DOMAINS_RAW: &str = include_str!("../data/blocked_domains.txt");
+static BLOCKED_DOMAINS: OnceLock<HashSet<&'static str>> = OnceLock::new();
+
+fn blocked_domains() -> &'static HashSet<&'static str> {
+    BLOCKED_DOMAINS.get_or_init(|| {
+        BLOCKED_DOMAINS_RAW
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect()
+    })
+}
+
+/// Checks exact domain and every parent suffix (e.g. `m.example.com` -> `example.com`).
+pub fn is_blocked_domain(host: &str) -> bool {
+    let mut h = host
+        .trim()
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if let Some(stripped) = h.strip_prefix("www.") {
+        h = stripped.to_string();
+    }
+    if h.is_empty() || !h.contains('.') {
+        return false;
+    }
+    let set = blocked_domains();
+    let mut cur: &str = &h;
+    loop {
+        if set.contains(cur) {
+            return true;
+        }
+        match cur.find('.') {
+            Some(idx) => {
+                let next = &cur[idx + 1..];
+                if !next.contains('.') {
+                    return false;
+                }
+                cur = next;
+            }
+            None => return false,
+        }
+    }
+}
+
+/// Extracts domain-like tokens from free-form goals or URLs and checks the offline blocklist.
+fn contains_blocked_domain(text: &str) -> bool {
+    for raw in text.split_whitespace() {
+        let cleaned = raw
+            .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-' && c != ':' && c != '/');
+        if cleaned.is_empty() {
+            continue;
+        }
+        let no_scheme = cleaned
+            .strip_prefix("https://")
+            .or_else(|| cleaned.strip_prefix("http://"))
+            .unwrap_or(cleaned);
+        let host_port = no_scheme.split('/').next().unwrap_or(no_scheme);
+        let host = host_port.split('?').next().unwrap_or(host_port);
+        let host = host.split(':').next().unwrap_or(host);
+        if host.contains('.') && is_blocked_domain(host) {
+            return true;
+        }
+    }
+    false
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActionRisk {
@@ -66,26 +134,17 @@ fn is_safe_url(url: &str) -> bool {
     (lower.starts_with("https://") || lower.starts_with("http://")) && !is_unsafe_goal(&lower)
 }
 
-/// Checks whether a goal/URL references explicit adult/NSFW or high-risk illegal content
-/// BEFORE executing any browser navigation or sending screenshots to the model.
+/// Checks whether a goal/URL references an offline-blocked adult domain (76k+ list)
+/// OR explicit adult/NSFW phrasing BEFORE executing any browser navigation.
 pub fn is_unsafe_goal(text: &str) -> bool {
+    if contains_blocked_domain(text) {
+        return true;
+    }
     let lower = text.to_lowercase();
     const BLOCKED_TERMS: &[&str] = &[
         "porn",
-        "pornhub",
-        "xvideos",
-        "xnxx",
-        "xhamster",
-        "redtube",
-        "youporn",
-        "onlyfans",
         "hentai",
         "nsfw",
-        "xxx",
-        "chaturbate",
-        "stripchat",
-        "brazzers",
-        "sex.com",
         "adult video",
         "explicit video",
         "nude generator",
@@ -187,5 +246,18 @@ mod tests {
             classify_tool("run_safe_command", &json!({ "command": "rm -rf /" })),
             ActionRisk::Blocked
         );
+    }
+
+    #[test]
+    fn offline_blocklist_blocks_adult_domains_without_false_positives() {
+        assert!(blocked_domains().len() > 50_000);
+        assert!(is_blocked_domain("pornhub.com"));
+        assert!(is_blocked_domain("www.pornhub.com"));
+        assert!(is_blocked_domain("m.xvideos.com"));
+        assert!(is_unsafe_goal("Open https://www.pornhub.com/video in Chrome"));
+        assert!(is_unsafe_goal("go to pornai.com"));
+        assert!(!is_blocked_domain("youtube.com"));
+        assert!(!is_blocked_domain("github.com"));
+        assert!(!is_unsafe_goal("Open Google Chrome and play Aashiq Banaya Aapne on YouTube"));
     }
 }
