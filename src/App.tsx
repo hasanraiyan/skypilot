@@ -36,6 +36,7 @@ export default function App() {
   const [modelId, setModelId] = useState("gemini-4-live");
   const [liveScreen, setLiveScreen] = useState(true);
   const [showInRecording, setShowInRecording] = useState(false);
+  const [recordVideo, setRecordVideo] = useState(false);
   const [userContext, setUserContext] = useState("");
   const [ctxSaved, setCtxSaved] = useState(false);
   const [panelTab, setPanelTab] = useState<"settings" | "sessions">("settings");
@@ -155,6 +156,7 @@ export default function App() {
     invoke<StateSnapshot>("get_state").then(setState).catch(() => {});
     invoke<boolean>("has_gemini_api_key").then(setHasKey).catch(() => {});
     invoke<string>("get_user_context").then(setUserContext).catch(() => {});
+    invoke<boolean>("get_video_recording_enabled").then(setRecordVideo).catch(() => {});
     invoke<string[]>("list_mics").then(setMics).catch(() => {});
     invoke<string[]>("list_speakers").then(setSpeakers).catch(() => {});
     resizeForMode("pill", true);
@@ -335,6 +337,10 @@ export default function App() {
 
           <div className="oneui-body">
             {error && <div className="error-box">{error}</div>}
+            {!error && (() => {
+              const lastAlert = [...state.logs].reverse().find((l) => l.level === "warn" || l.level === "stop");
+              return lastAlert ? <div className="error-box">{lastAlert.message}</div> : null;
+            })()}
 
             {panelTab === "sessions" ? (
               selectedSessionId ? (
@@ -696,6 +702,24 @@ export default function App() {
                       .then(setState)
                       .catch(() => {})
                   }
+                />
+                <span className="oneui-switch" />
+              </label>
+
+              <label className="oneui-toggle-row">
+                <div className="oneui-toggle-text">
+                  <span>Record session video (MP4)</span>
+                  <small>Opt-in · unmasked desktop capture via ffmpeg</small>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={recordVideo}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    invoke<boolean>("set_video_recording_enabled", { enabled: next })
+                      .then(setRecordVideo)
+                      .catch((err) => setError(String(err)));
+                  }}
                 />
                 <span className="oneui-switch" />
               </label>

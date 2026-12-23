@@ -499,12 +499,33 @@ pub fn run() {
             save_user_context,
             list_sessions,
             get_session_events,
+            get_video_recording_enabled,
+            set_video_recording_enabled,
             open_session_path,
             run_agent_prompt,
             run_notepad_smoke_test
         ])
         .run(tauri::generate_context!())
         .expect("error while running SkyPilot");
+}
+
+#[tauri::command]
+fn get_video_recording_enabled() -> bool {
+    session_recorder::is_video_recording_enabled()
+}
+
+#[tauri::command]
+fn set_video_recording_enabled(ctx: State<'_, AppCtx>, enabled: bool) -> Result<bool, String> {
+    let saved = session_recorder::set_video_recording_enabled(enabled)?;
+    ctx.shared.log(
+        "info",
+        if saved {
+            "Session video recording enabled (applies to next session)"
+        } else {
+            "Session video recording disabled"
+        },
+    );
+    Ok(saved)
 }
 
 #[tauri::command]

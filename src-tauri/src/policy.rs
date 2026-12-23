@@ -33,13 +33,16 @@ fn is_safe_command(cmd: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    // Block shell chaining / redirection / subshell metacharacters to stop injection chaining.
-    const FORBIDDEN: &[char] = &['&', '|', ';', '>', '<', '`', '$', '\n', '\r'];
+    // Block shell chaining / redirection / env-expansion / subshell metacharacters.
+    const FORBIDDEN: &[char] = &['&', '|', ';', '>', '<', '`', '$', '%', '\n', '\r'];
     if trimmed.chars().any(|c| FORBIDDEN.contains(&c)) {
         return false;
     }
     let lower = trimmed.to_lowercase();
-    let allowed_prefixes = [
+    if lower.contains("--output") || lower.contains(" -o ") {
+        return false;
+    }
+    let exact_or_arg = [
         "git status",
         "git diff",
         "git log",
@@ -51,11 +54,11 @@ fn is_safe_command(cmd: &str) -> bool {
         "time /t",
         "ipconfig",
         "ver",
-        "echo ",
+        "echo",
     ];
-    allowed_prefixes
+    exact_or_arg
         .iter()
-        .any(|p| lower == p.trim_end() || lower.starts_with(p))
+        .any(|p| lower == *p || lower.starts_with(&format!("{p} ")))
 }
 
 fn is_safe_url(url: &str) -> bool {

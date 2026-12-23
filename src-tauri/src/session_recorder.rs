@@ -36,8 +36,56 @@ pub struct SessionRecorder {
     video_child: Mutex<Option<Child>>,
 }
 
+const MAX_SAVED_SESSIONS: usize = 25;
+
+fn video_flag_path() -> Option<PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    Some(PathBuf::from(base).join("SkyPilot").join("record_video.enabled"))
+}
+
+pub fn is_video_recording_enabled() -> bool {
+    video_flag_path().map(|p| p.is_file()).unwrap_or(false)
+}
+
+pub fn set_video_recording_enabled(enabled: bool) -> Result<bool, String> {
+    let Some(path) = video_flag_path() else {
+        return Err("LOCALAPPDATA not set.".to_string());
+    };
+    if enabled {
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::write(&path, "1").map_err(|e| e.to_string())?;
+    } else if path.exists() {
+        let _ = fs::remove_file(&path);
+    }
+    Ok(enabled)
+}
+
+fn prune_old_sessions(keep: usize) {
+    let Some(root) = sessions_root() else { return };
+    let Ok(entries) = fs::read_dir(&root) else { return };
+    let mut dirs: Vec<(u64, PathBuf)> = entries
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            let ts = name.split('_').next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+            (ts, e.path())
+        })
+        .collect();
+    if dirs.len() <= keep {
+        return;
+    }
+    dirs.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, path) in dirs.into_iter().skip(keep) {
+        let _ = fs::remove_dir_all(path);
+    }
+}
+
 impl SessionRecorder {
     pub fn start(session_label: &str) -> Self {
+        prune_old_sessions(MAX_SAVED_SESSIONS);
         let dir = sessions_root().map(|root| root.join(format!("{}_{}", now_ms(), sanitize(session_label))));
         let frames_dir = dir.as_ref().map(|d| d.join("frames"));
         if let Some(ref fdir) = frames_dir {
@@ -50,7 +98,10 @@ impl SessionRecorder {
             frame_seq: AtomicU64::new(0),
             video_child: Mutex::new(None),
         };
-        rec.start_video();
+        // Opt-in desktop video recording (default OFF to avoid silently capturing unmasked passwords).
+        if is_video_recording_enabled() {
+            rec.start_video();
+        }
         rec
     }
 

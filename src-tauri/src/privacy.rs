@@ -48,22 +48,22 @@ pub fn focused_password_rect() -> Option<RedactRect> {
 }
 
 /// Blacks out `rects` (mapped from screen coordinates to JPEG pixels) on the
-/// in-memory JPEG copy before transmission. Returns original `b64` if `rects` is empty.
-pub fn mask_regions_jpeg_b64(
+/// in-memory JPEG copy before transmission. Returns `None` if decoding or encoding
+/// fails while redaction rects are present (fail-closed — never leak unmasked frame!).
+pub fn mask_regions_jpeg_b64_checked(
     b64: &str,
     screen_w: u32,
     screen_h: u32,
     rects: &[RedactRect],
-) -> String {
-    if rects.is_empty() || screen_w == 0 || screen_h == 0 {
-        return b64.to_string();
+) -> Option<String> {
+    if rects.is_empty() {
+        return Some(b64.to_string());
     }
-    let Ok(bytes) = B64.decode(b64) else {
-        return b64.to_string();
-    };
-    let Ok(dyn_img) = image::load_from_memory(&bytes) else {
-        return b64.to_string();
-    };
+    if screen_w == 0 || screen_h == 0 {
+        return None;
+    }
+    let bytes = B64.decode(b64).ok()?;
+    let dyn_img = image::load_from_memory(&bytes).ok()?;
     let mut img = dyn_img.to_rgba8();
     let (iw, ih) = img.dimensions();
     let sx = iw as f32 / screen_w as f32;
@@ -85,14 +85,30 @@ pub fn mask_regions_jpeg_b64(
     let rgb = image::DynamicImage::ImageRgba8(img).to_rgb8();
     let mut out = Vec::with_capacity(bytes.len());
     let mut enc = JpegEncoder::new_with_quality(&mut out, 74);
-    if enc
-        .encode(rgb.as_raw(), rgb.width(), rgb.height(), image::ExtendedColorType::Rgb8)
-        .is_ok()
-    {
-        B64.encode(&out)
+    enc.encode(rgb.as_raw(), rgb.width(), rgb.height(), image::ExtendedColorType::Rgb8)
+        .ok()?;
+    Some(B64.encode(&out))
+}
+
+/// Shared helper: masks the currently focused password field (if any).
+/// Returns `None` if a password field is focused and masking fails (drop frame!).
+pub fn prepare_jpeg_for_upload(b64: &str, screen_w: u32, screen_h: u32) -> Option<String> {
+    if let Some(pw) = focused_password_rect() {
+        mask_regions_jpeg_b64_checked(b64, screen_w, screen_h, &[pw])
     } else {
-        b64.to_string()
+        Some(b64.to_string())
     }
+}
+
+/// Kept for unit tests; delegates to fail-closed checked masker.
+#[cfg(test)]
+pub fn mask_regions_jpeg_b64(
+    b64: &str,
+    screen_w: u32,
+    screen_h: u32,
+    rects: &[RedactRect],
+) -> String {
+    mask_regions_jpeg_b64_checked(b64, screen_w, screen_h, rects).unwrap_or_default()
 }
 
 #[cfg(test)]

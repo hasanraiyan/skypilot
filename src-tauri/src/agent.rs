@@ -165,6 +165,14 @@ impl LiveSessionManager {
             *guard = Some(cmd_tx);
         }
 
+        // Fix #2: transition back to Active BEFORE spawning so Stop -> Start always works cleanly!
+        shared.transition(
+            SessionStatus::Active,
+            Some("Connecting to Gemini Live".to_string()),
+            None,
+        );
+        shared.set_activity(AgentActivity::Working);
+
         let manager = Arc::clone(self);
         tauri::async_runtime::spawn(async move {
             let mut attempt: u32 = 0;
@@ -193,10 +201,6 @@ impl LiveSessionManager {
                 match res {
                     Ok(LoopOutcome::CleanExit) => break,
                     Ok(LoopOutcome::RetryableDrop(reason)) => {
-                        // Clear stale resumption handle so next attempt never hits 1008 "already connected"
-                        if let Ok(mut g) = manager.resumption_handle.lock() {
-                            *g = None;
-                        }
                         if shared.status() == SessionStatus::Stopped || attempt >= MAX_RECONNECTS {
                             shared.log("stop", format!("Disconnected: {reason}"));
                             break;
@@ -210,11 +214,24 @@ impl LiveSessionManager {
                         tokio::time::sleep(Duration::from_secs(backoff)).await;
                     }
                     Err(e) => {
-                        if e.contains("10054") || e.contains("1008") || e.contains("WebSocket error")
+                        // Treat transient network/socket errors as retryable with backoff.
+                        if (e.contains("10054") || e.contains("1008") || e.contains("WebSocket error") || e.contains("connect failed"))
+                            && shared.status() != SessionStatus::Stopped
+                            && attempt < MAX_RECONNECTS
                         {
-                            if let Ok(mut g) = manager.resumption_handle.lock() {
-                                *g = None;
+                            if e.contains("1008") {
+                                if let Ok(mut g) = manager.resumption_handle.lock() {
+                                    *g = None;
+                                }
                             }
+                            attempt += 1;
+                            let backoff = 1u64 << (attempt - 1);
+                            shared.log(
+                                "warn",
+                                format!("Connection error ({e}) — retrying ({attempt}/{MAX_RECONNECTS}) in {backoff}s"),
+                            );
+                            tokio::time::sleep(Duration::from_secs(backoff)).await;
+                            continue;
                         }
                         shared.log("stop", e);
                         break;
@@ -425,7 +442,8 @@ fn execute_tool(
         }
         "open_url" => {
             let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
-            match Command::new("cmd").args(["/C", "start", "", url]).spawn() {
+            // Fix #13: Use rundll32 url.dll,FileProtocolHandler directly (no cmd.exe `&` injection!).
+            match Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn() {
                 Ok(_) => {
                     std::thread::sleep(Duration::from_millis(450));
                     state.log("ok", format!("Agent opened URL: {url}"));
@@ -436,12 +454,15 @@ fn execute_tool(
         }
         "capture_screen" => {
             let hwnd = args.get("hwnd").and_then(|v| v.as_i64()).map(|h| h as isize);
+            let (sw, sh) = input::primary_screen_size();
             // Fast path: reuse warm LiveScreenStream JPEG (~15–40 ms instead of cold 1,500 ms PNG)!
             if hwnd.is_none() {
                 if let Some(stream) = live_stream {
-                    stream.request_immediate();
-                    std::thread::sleep(Duration::from_millis(80));
-                    if let Some(frame) = stream.latest() {
+                    if let Some(frame) = stream.capture_fresh(Duration::from_millis(350)).or_else(|| stream.latest()) {
+                        // Fix #5: ALWAYS mask focused password fields (fail-closed!).
+                        let Some(safe_b64) = privacy::prepare_jpeg_for_upload(&frame.jpeg_b64, sw, sh) else {
+                            return (json!({ "ok": false, "error": "Screen capture withheld (password masking failed)." }), None);
+                        };
                         state.set_last_capture_ms(frame.encode_ms);
                         return (
                             json!({
@@ -451,13 +472,17 @@ fn execute_tool(
                                 "kb": frame.jpeg_bytes / 1024,
                                 "warm": true
                             }),
-                            Some(("image/jpeg", frame.jpeg_b64)),
+                            Some(("image/jpeg", safe_b64)),
                         );
                     }
                 }
             }
             match capture::capture_single_frame(hwnd) {
                 Ok(cap) => {
+                    // Fix #5: Block unmasked PNG upload while a password input is focused!
+                    if privacy::focused_password_rect().is_some() {
+                        return (json!({ "ok": false, "error": "Screen capture paused while password field is focused." }), None);
+                    }
                     state.set_last_capture_ms(cap.capture_ms);
                     let raw_b64 = cap
                         .image_data_url
@@ -926,12 +951,12 @@ async fn run_persistent_loop(
                 let _ = write.send(Message::Text(msg.to_string())).await;
             }
 
-            // Option C Adaptive Vision tick: 0 FPS when Idle, burst on task/VAD/tool, backoff + perceptual diff
+            // Option C Adaptive Vision tick: 0 FPS when Idle/Paused, burst on task/VAD/tool
             _ = vision_tick.tick() => {
                 let now = Instant::now();
-                let wants = live_screen && setup_ready && vision.wants_capture(now);
+                let wants = live_screen && setup_ready && shared.status() == SessionStatus::Active && vision.wants_capture(now);
                 if let Some(ref stream) = live_stream {
-                    stream.set_armed(live_screen && vision.is_armed() && !speaking);
+                    stream.set_armed(live_screen && shared.status() == SessionStatus::Active && vision.is_armed() && !speaking);
                     if wants && !speaking {
                         stream.request_immediate();
                         if let Some(frame) = stream.latest() {
@@ -1080,7 +1105,8 @@ async fn run_persistent_loop(
             }
 
             Some(mic_b64) = mic_rx.recv() => {
-                if setup_ready && shared.status() != SessionStatus::Stopped {
+                // Fix #4: Only stream mic audio when session is Active (Pause stops listening!).
+                if setup_ready && shared.status() == SessionStatus::Active {
                     if !logged_first_mic {
                         logged_first_mic = true;
                         shared.log("info", "First silence-gated 16kHz audio chunk streamed (realtimeInput.audio)");
@@ -1113,16 +1139,19 @@ async fn run_persistent_loop(
                     Message::Text(t) => t,
                     Message::Binary(b) => String::from_utf8_lossy(&b).to_string(),
                     Message::Close(frame) => {
+                        let code = frame.as_ref().map(|f| u16::from(f.code)).unwrap_or(0);
                         let reason = frame
                             .map(|f| format!("Closed ({}): {}", f.code, f.reason))
                             .unwrap_or_else(|| "Gemini Live closed connection".to_string());
-                        if reason.contains("1008") || reason.contains("already connected") {
+                        if code == 1008 || reason.contains("already connected") {
                             if let Ok(mut g) = manager.resumption_handle.lock() {
                                 *g = None;
                             }
-                            outcome = LoopOutcome::RetryableDrop(reason);
+                        }
+                        if code == 1000 {
+                            shared.log("info", reason);
                         } else {
-                            shared.log("warn", reason);
+                            outcome = LoopOutcome::RetryableDrop(reason);
                         }
                         break;
                     }

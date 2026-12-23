@@ -267,15 +267,26 @@ fn audit_log_path() -> Option<PathBuf> {
     Some(dir.join("agent.log"))
 }
 
+const MAX_AUDIT_LOG_BYTES: u64 = 2 * 1024 * 1024;
+
 fn append_audit_file(timestamp_ms: u128, level: &str, message: &str) {
-    // Redact anything that looks like a key/secret before writing to disk.
+    // Redact anything that looks like a key/secret or raw typed text before writing to disk.
+    let lower = message.to_lowercase();
     if message.contains("AQ.")
         || message.contains("AIza")
-        || message.to_lowercase().contains("apikey=")
+        || lower.contains("apikey=")
+        || lower.contains("type(\"")
     {
         return;
     }
     if let Some(path) = audit_log_path() {
+        // Keep agent.log bounded at 2 MB (rotate to agent.log.old once exceeded).
+        if let Ok(meta) = fs::metadata(&path) {
+            if meta.len() >= MAX_AUDIT_LOG_BYTES {
+                let backup = path.with_extension("log.old");
+                let _ = fs::rename(&path, backup);
+            }
+        }
         if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
             let _ = writeln!(file, "{timestamp_ms} [{level}] {message}");
         }
