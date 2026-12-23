@@ -17,8 +17,8 @@ pub struct TaskProgress {
 }
 
 const MODEL_CHAIN: &[&str] = &[
-    "gemini-2.5-flash",
     "gemini-3.5-flash-lite",
+    "gemini-2.5-flash",
     "gemini-3.1-flash-lite",
     "gemini-3-flash-preview",
     "gemini-4-hydrogen",
@@ -44,6 +44,7 @@ fn system_prompt() -> &'static str {
      - {\"action\":\"wait\",\"ms\":int,\"reason\":str} \
      - {\"action\":\"done\",\"summary\":str} \
      - {\"action\":\"fail\",\"summary\":str} \
+     Optional on ANY action: \"wait_ms\":int (0-4000) to control how long to wait after the action before the next screenshot (e.g. 2000 when launching Chrome, 1500 after loading a website). \
      Rules: \
      1. To switch to an already-open app listed in OPEN_WINDOWS, ALWAYS use focus_window with its exact hwnd — NEVER spam alt+tab, win+d, or win+m! \
      2. Read LAST_ACTION_RESULT in RECENT_STEPS before acting: if screenChanged=false (diff < 1.0), your previous action did NOT take effect — do NOT repeat it blindly; try a different target, wait, or use the active window! \
@@ -380,6 +381,10 @@ pub async fn run_computer_task(
         recorder.record_event("cu.action", json!({ "step": step, "model": used_model, "latencyMs": latency_ms, "action": action }));
 
         let pre_thumb = frame.thumb;
+        let ai_wait_ms = action
+            .get("wait_ms")
+            .and_then(|v| v.as_u64())
+            .map(|ms| ms.clamp(0, 4000));
         match kind.as_str() {
             "done" => {
                 let summary = action.get("summary").and_then(|v| v.as_str()).unwrap_or("Done").to_string();
@@ -434,7 +439,7 @@ pub async fn run_computer_task(
                 if let Err(e) = res {
                     return json!({ "ok": false, "error": e, "steps": step });
                 }
-                let settle_ms = if clicks >= 2 { 900 } else { 320 };
+                let settle_ms = ai_wait_ms.unwrap_or(if clicks >= 2 { 1600 } else { 320 });
                 tokio::time::sleep(Duration::from_millis(settle_ms)).await;
                 let fb = action_feedback_suffix(stream, &pre_thumb, prev_seq);
                 history.push(format!("step {step}: click({nx},{ny},{button},clicks={clicks}) — {reason}{fb}"));
@@ -456,7 +461,7 @@ pub async fn run_computer_task(
                 if let Err(e) = input::drag_mouse(shared, x1, y1, x2, y2, 260) {
                     return json!({ "ok": false, "error": e, "steps": step });
                 }
-                tokio::time::sleep(Duration::from_millis(260)).await;
+                tokio::time::sleep(Duration::from_millis(ai_wait_ms.unwrap_or(260))).await;
                 let fb = action_feedback_suffix(stream, &pre_thumb, prev_seq);
                 history.push(format!("step {step}: drag({x1},{y1}->{x2},{y2}) — {reason}{fb}"));
             }
@@ -469,7 +474,7 @@ pub async fn run_computer_task(
                 if let Err(e) = input::scroll_wheel(shared, delta, pos) {
                     return json!({ "ok": false, "error": e, "steps": step });
                 }
-                tokio::time::sleep(Duration::from_millis(250)).await;
+                tokio::time::sleep(Duration::from_millis(ai_wait_ms.unwrap_or(250))).await;
                 let fb = action_feedback_suffix(stream, &pre_thumb, prev_seq);
                 history.push(format!("step {step}: scroll({delta}) — {reason}{fb}"));
             }
@@ -484,11 +489,11 @@ pub async fn run_computer_task(
                     if let Err(e) = input::press_vk(shared, 0x0D) {
                         return json!({ "ok": false, "error": e, "steps": step });
                     }
-                    tokio::time::sleep(Duration::from_millis(850)).await;
+                    tokio::time::sleep(Duration::from_millis(ai_wait_ms.unwrap_or(1000))).await;
                     let fb = action_feedback_suffix(stream, &pre_thumb, prev_seq);
                     history.push(format!("step {step}: type(\"{}\", submit=true) — {reason}{fb}", text.chars().take(40).collect::<String>()));
                 } else {
-                    tokio::time::sleep(Duration::from_millis(180)).await;
+                    tokio::time::sleep(Duration::from_millis(ai_wait_ms.unwrap_or(180))).await;
                     let fb = action_feedback_suffix(stream, &pre_thumb, prev_seq);
                     history.push(format!("step {step}: type(\"{}\") — {reason}{fb}", text.chars().take(40).collect::<String>()));
                 }
@@ -500,7 +505,7 @@ pub async fn run_computer_task(
                         if let Err(e) = input::press_vk(shared, vk) {
                             return json!({ "ok": false, "error": e, "steps": step });
                         }
-                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        tokio::time::sleep(Duration::from_millis(ai_wait_ms.unwrap_or(250))).await;
                         let fb = action_feedback_suffix(stream, &pre_thumb, prev_seq);
                         history.push(format!("step {step}: key({key}) — {reason}{fb}"));
                     }
@@ -520,11 +525,13 @@ pub async fn run_computer_task(
                     history.push(format!("step {step}: hotkey failed ({e}) — try clicking the target or using a standard key name."));
                     continue;
                 }
-                let settle_ms = if keys.len() >= 2 && (keys.iter().any(|k| k.eq_ignore_ascii_case("win")) || keys.iter().any(|k| k.eq_ignore_ascii_case("n"))) {
-                    650
-                } else {
-                    320
-                };
+                let settle_ms = ai_wait_ms.unwrap_or(
+                    if keys.len() >= 2 && (keys.iter().any(|k| k.eq_ignore_ascii_case("win")) || keys.iter().any(|k| k.eq_ignore_ascii_case("n"))) {
+                        900
+                    } else {
+                        320
+                    },
+                );
                 tokio::time::sleep(Duration::from_millis(settle_ms)).await;
                 let fb = action_feedback_suffix(stream, &pre_thumb, prev_seq);
                 history.push(format!("step {step}: hotkey({keys:?}) — {reason}{fb}"));
@@ -537,7 +544,7 @@ pub async fn run_computer_task(
                 }
                 match windows_api::focus_window(hwnd) {
                     Ok(()) => {
-                        tokio::time::sleep(Duration::from_millis(450)).await;
+                        tokio::time::sleep(Duration::from_millis(ai_wait_ms.unwrap_or(450))).await;
                         let fb = action_feedback_suffix(stream, &pre_thumb, prev_seq);
                         history.push(format!("step {step}: focus_window(hwnd={hwnd}) — {reason}{fb}"));
                     }
@@ -556,7 +563,7 @@ pub async fn run_computer_task(
                 }
                 match windows_api::set_window_state(hwnd, st) {
                     Ok(()) => {
-                        tokio::time::sleep(Duration::from_millis(350)).await;
+                        tokio::time::sleep(Duration::from_millis(ai_wait_ms.unwrap_or(350))).await;
                         let fb = action_feedback_suffix(stream, &pre_thumb, prev_seq);
                         history.push(format!("step {step}: set_window_state(hwnd={hwnd}, {st}) — {reason}{fb}"));
                     }
