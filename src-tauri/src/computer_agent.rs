@@ -51,7 +51,7 @@ fn system_prompt() -> &'static str {
      3. Look closely at the ACTUAL screenshot pixels — never assume an icon/button doesn't exist. \
      4. For desktop/file icons, always use clicks:2 in a single click action. \
      5. After launching an app (e.g. Win+R then type with submit:true, or double-clicking a desktop icon), wait ~1000ms for the window to appear before clicking or switching windows. \
-     6. Use exact browser shortcuts (ctrl+l = address bar, ctrl+t = new tab, ctrl+shift+n = incognito). NEVER press ctrl+shift+o (that opens Bookmarks!). If a tab is already on YouTube, just click/search in that tab. \
+     6. Use exact browser shortcuts (ctrl+l = address bar, ctrl+t = new tab, ctrl+shift+n = incognito). NEVER press ctrl+shift+o (that opens Bookmarks!). If the target website or search results are already visible in the screenshot or ACTIVE_WINDOW, DO NOT open a new tab or search again — click the video/result thumbnail directly. \
      7. Verify the result in the NEXT screenshot before returning done. \
      8. Stop and return done as soon as the goal is visibly achieved."
 }
@@ -141,13 +141,14 @@ async fn call_grounder_model(
         history[start..].join("\n")
     };
     let user_ctx = credentials::read_user_context();
+    let active_now = active_window_label();
     let user_text = if user_ctx.is_empty() {
         format!(
-            "GOAL: {goal}\nOPEN_WINDOWS: {windows_info}\nRECENT_STEPS:\n{hist_text}\nPick the single best next action JSON."
+            "GOAL: {goal}\nACTIVE_WINDOW: {active_now}\nOPEN_WINDOWS: {windows_info}\nRECENT_STEPS:\n{hist_text}\nPick the single best next action JSON."
         )
     } else {
         format!(
-            "USER_PREFERENCES: {user_ctx}\nGOAL: {goal}\nOPEN_WINDOWS: {windows_info}\nRECENT_STEPS:\n{hist_text}\nPick the single best next action JSON."
+            "USER_PREFERENCES: {user_ctx}\nGOAL: {goal}\nACTIVE_WINDOW: {active_now}\nOPEN_WINDOWS: {windows_info}\nRECENT_STEPS:\n{hist_text}\nPick the single best next action JSON."
         )
     };
     let mut gen_cfg = json!({
