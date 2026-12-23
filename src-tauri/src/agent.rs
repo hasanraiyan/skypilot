@@ -986,7 +986,13 @@ async fn run_persistent_loop(
                                     let (sw, sh) = input::primary_screen_size();
                                     let safe_b64 = if let Some(pw) = privacy::focused_password_rect() {
                                         shared.log("info", "Privacy mask redacted focused password field");
-                                        privacy::mask_regions_jpeg_b64(&frame.jpeg_b64, sw, sh, &[pw])
+                                        match privacy::mask_regions_jpeg_b64_checked(&frame.jpeg_b64, sw, sh, &[pw]) {
+                                            Some(m) => m,
+                                            None => {
+                                                shared.log("warn", "Frame dropped — password masking failed");
+                                                continue;
+                                            }
+                                        }
                                     } else {
                                         frame.jpeg_b64.clone()
                                     };
@@ -1507,7 +1513,10 @@ async fn run_persistent_loop(
                                                 };
                                                 let final_b64 = if let Some(pw) = privacy::focused_password_rect() {
                                                     shared.log("info", "Privacy mask redacted focused password field");
-                                                    privacy::mask_regions_jpeg_b64(&marked_b64, frame.width, frame.height, &[pw])
+                                                    match privacy::mask_regions_jpeg_b64_checked(&marked_b64, frame.width, frame.height, &[pw]) {
+                                                        Some(m) => m,
+                                                        None => String::new(),
+                                                    }
                                                 } else {
                                                     marked_b64
                                                 };
