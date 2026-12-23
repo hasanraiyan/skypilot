@@ -286,7 +286,6 @@ pub async fn run_computer_task(
 
     let max_steps = max_steps_arg.unwrap_or(DEFAULT_MAX_STEPS).clamp(1, 60);
     let mut history: Vec<String> = Vec::new();
-    let mut prev_seq: u64 = 0;
     let mut cooldowns: HashMap<&'static str, Instant> = HashMap::new();
     let mut loop_breaker = loop_guard::LoopGuard::new();
 
@@ -319,7 +318,7 @@ pub async fn run_computer_task(
         let Some(frame) = frame else {
             return json!({ "ok": false, "error": "Could not capture screenshot." });
         };
-        prev_seq = frame.seq;
+        let pre_seq = frame.seq;
 
         let (sw, sh) = input::primary_screen_size();
         let safe_b64 = if let Some(pw) = privacy::focused_password_rect() {
@@ -475,8 +474,7 @@ pub async fn run_computer_task(
                 }
                 let settle_ms = ai_wait_ms.unwrap_or(if clicks >= 2 { 1600 } else { 320 });
                 tokio::time::sleep(Duration::from_millis(settle_ms)).await;
-                let (fb, new_seq) = record_action_feedback(recorder, step, &kind, settle_ms, stream, &pre_thumb, prev_seq);
-                prev_seq = new_seq;
+                let (fb, _new_seq) = record_action_feedback(recorder, step, &kind, settle_ms, stream, &pre_thumb, pre_seq);
                 history.push(format!("step {step}: click({nx},{ny},{button},clicks={clicks}) — {reason}{fb}"));
             }
             "drag" => {
@@ -498,8 +496,7 @@ pub async fn run_computer_task(
                 }
                 let settle_ms = ai_wait_ms.unwrap_or(260);
                 tokio::time::sleep(Duration::from_millis(settle_ms)).await;
-                let (fb, new_seq) = record_action_feedback(recorder, step, &kind, settle_ms, stream, &pre_thumb, prev_seq);
-                prev_seq = new_seq;
+                let (fb, _new_seq) = record_action_feedback(recorder, step, &kind, settle_ms, stream, &pre_thumb, pre_seq);
                 history.push(format!("step {step}: drag({x1},{y1}->{x2},{y2}) — {reason}{fb}"));
             }
             "scroll" => {
@@ -513,8 +510,7 @@ pub async fn run_computer_task(
                 }
                 let settle_ms = ai_wait_ms.unwrap_or(250);
                 tokio::time::sleep(Duration::from_millis(settle_ms)).await;
-                let (fb, new_seq) = record_action_feedback(recorder, step, &kind, settle_ms, stream, &pre_thumb, prev_seq);
-                prev_seq = new_seq;
+                let (fb, _new_seq) = record_action_feedback(recorder, step, &kind, settle_ms, stream, &pre_thumb, pre_seq);
                 history.push(format!("step {step}: scroll({delta}) — {reason}{fb}"));
             }
             "type" => {
@@ -530,14 +526,12 @@ pub async fn run_computer_task(
                     }
                     let settle_ms = ai_wait_ms.unwrap_or(1000);
                     tokio::time::sleep(Duration::from_millis(settle_ms)).await;
-                    let (fb, new_seq) = record_action_feedback(recorder, step, &kind, settle_ms, stream, &pre_thumb, prev_seq);
-                    prev_seq = new_seq;
+                    let (fb, _new_seq) = record_action_feedback(recorder, step, &kind, settle_ms, stream, &pre_thumb, pre_seq);
                     history.push(format!("step {step}: type(\"{}\", submit=true) — {reason}{fb}", text.chars().take(40).collect::<String>()));
                 } else {
                     let settle_ms = ai_wait_ms.unwrap_or(180);
                     tokio::time::sleep(Duration::from_millis(settle_ms)).await;
-                    let (fb, new_seq) = record_action_feedback(recorder, step, &kind, settle_ms, stream, &pre_thumb, prev_seq);
-                    prev_seq = new_seq;
+                    let (fb, _new_seq) = record_action_feedback(recorder, step, &kind, settle_ms, stream, &pre_thumb, pre_seq);
                     history.push(format!("step {step}: type(\"{}\") — {reason}{fb}", text.chars().take(40).collect::<String>()));
                 }
             }
@@ -550,8 +544,7 @@ pub async fn run_computer_task(
                         }
                         let settle_ms = ai_wait_ms.unwrap_or(250);
                         tokio::time::sleep(Duration::from_millis(settle_ms)).await;
-                        let (fb, new_seq) = record_action_feedback(recorder, step, &kind, settle_ms, stream, &pre_thumb, prev_seq);
-                        prev_seq = new_seq;
+                        let (fb, _new_seq) = record_action_feedback(recorder, step, &kind, settle_ms, stream, &pre_thumb, pre_seq);
                         history.push(format!("step {step}: key({key}) — {reason}{fb}"));
                     }
                     None => history.push(format!("step {step}: unsupported key({key})")),
@@ -578,8 +571,7 @@ pub async fn run_computer_task(
                     },
                 );
                 tokio::time::sleep(Duration::from_millis(settle_ms)).await;
-                let (fb, new_seq) = record_action_feedback(recorder, step, &kind, settle_ms, stream, &pre_thumb, prev_seq);
-                prev_seq = new_seq;
+                let (fb, _new_seq) = record_action_feedback(recorder, step, &kind, settle_ms, stream, &pre_thumb, pre_seq);
                 history.push(format!("step {step}: hotkey({keys:?}) — {reason}{fb}"));
             }
             "focus_window" => {
@@ -592,8 +584,7 @@ pub async fn run_computer_task(
                     Ok(()) => {
                         let settle_ms = ai_wait_ms.unwrap_or(450);
                         tokio::time::sleep(Duration::from_millis(settle_ms)).await;
-                        let (fb, new_seq) = record_action_feedback(recorder, step, &kind, settle_ms, stream, &pre_thumb, prev_seq);
-                        prev_seq = new_seq;
+                        let (fb, _new_seq) = record_action_feedback(recorder, step, &kind, settle_ms, stream, &pre_thumb, pre_seq);
                         history.push(format!("step {step}: focus_window(hwnd={hwnd}) — {reason}{fb}"));
                     }
                     Err(e) => {
@@ -613,8 +604,7 @@ pub async fn run_computer_task(
                     Ok(()) => {
                         let settle_ms = ai_wait_ms.unwrap_or(350);
                         tokio::time::sleep(Duration::from_millis(settle_ms)).await;
-                        let (fb, new_seq) = record_action_feedback(recorder, step, &kind, settle_ms, stream, &pre_thumb, prev_seq);
-                        prev_seq = new_seq;
+                        let (fb, _new_seq) = record_action_feedback(recorder, step, &kind, settle_ms, stream, &pre_thumb, pre_seq);
                         history.push(format!("step {step}: set_window_state(hwnd={hwnd}, {st}) — {reason}{fb}"));
                     }
                     Err(e) => {
