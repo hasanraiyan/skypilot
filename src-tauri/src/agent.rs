@@ -699,7 +699,15 @@ fn execute_tool(
         }
         "run_safe_command" => {
             let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
-            match Command::new("cmd").args(["/C", cmd]).output() {
+            let mut command = Command::new("cmd");
+            command.args(["/C", cmd]);
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                command.creation_flags(CREATE_NO_WINDOW);
+            }
+            match command.output() {
                 Ok(out) => {
                     let stdout: String = String::from_utf8_lossy(&out.stdout).chars().take(1200).collect();
                     let stderr: String = String::from_utf8_lossy(&out.stderr).chars().take(400).collect();

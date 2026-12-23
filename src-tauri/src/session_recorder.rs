@@ -292,12 +292,18 @@ pub fn list_sessions(limit: usize) -> Vec<SessionSummary> {
 }
 
 fn find_ffmpeg() -> Option<PathBuf> {
-    if let Ok(status) = Command::new("ffmpeg")
+    let mut probe = Command::new("ffmpeg");
+    probe
         .arg("-version")
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
+        .stderr(Stdio::null());
+    #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        probe.creation_flags(CREATE_NO_WINDOW);
+    }
+    if let Ok(status) = probe.status() {
         if status.success() {
             return Some(PathBuf::from("ffmpeg"));
         }
