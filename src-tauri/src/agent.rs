@@ -930,21 +930,46 @@ async fn run_persistent_loop(
         }
 
         tokio::select! {
-            // Async background computer_agent completion notifier — wakes gemini-4-live immediately!
+            // Async background computer_agent completion notifier — wakes gemini-4-live immediately
+            // WITH a fresh post-task screenshot + active window context so Live can plan the next micro-step!
             Some((tid, res)) = task_done_rx.recv() => {
                 last_activity = Instant::now();
                 user_turn_since_reply = true;
                 suppressing_repeat = false;
                 let ok = res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                let active_win = active_window_summary();
                 let note = format!(
-                    "[BACKGROUND TASK {tid} {}] {}",
+                    "[BACKGROUND TASK {tid} {}] active=\"{active_win}\" result={res}\nInspect the attached fresh screenshot to decide the NEXT single small step, or confirm done if the user's goal is now visibly achieved.",
                     if ok { "COMPLETED" } else { "FAILED" },
-                    res
                 );
-                recorder.record_event("cu.notify_live", json!({ "taskId": tid, "ok": ok, "result": res }));
+                let mut parts = vec![json!({ "text": note })];
+                if live_screen {
+                    if let Some(ref stream) = live_stream {
+                        if let Some(frame) = stream.capture_fresh(Duration::from_millis(650)).or_else(|| stream.latest()) {
+                            let (sw, sh) = input::primary_screen_size();
+                            if let Some(safe_b64) = privacy::prepare_jpeg_for_upload(&frame.jpeg_b64, sw, sh) {
+                                recorder.record_frame(
+                                    &format!("cu_done_{tid}_to_live"),
+                                    "image/jpeg",
+                                    &safe_b64,
+                                    json!({ "source": "cu_done_snapshot", "taskId": tid, "frameSeq": frame.seq }),
+                                );
+                                parts.push(json!({
+                                    "inlineData": {
+                                        "mimeType": "image/jpeg",
+                                        "data": safe_b64
+                                    }
+                                }));
+                                last_sent_frame_seq = frame.seq;
+                                last_sent_thumb = Some(frame.thumb);
+                            }
+                        }
+                    }
+                }
+                recorder.record_event("cu.notify_live", json!({ "taskId": tid, "ok": ok, "active": active_win, "result": res, "withScreenshot": parts.len() > 1 }));
                 let msg = json!({
                     "clientContent": {
-                        "turns": [{ "role": "user", "parts": [{ "text": note }] }],
+                        "turns": [{ "role": "user", "parts": parts }],
                         "turnComplete": true
                     }
                 });
@@ -1280,11 +1305,29 @@ async fn run_persistent_loop(
                             let span_start = telemetry::now_ms();
                             let span_timer = Instant::now();
                             let (mut result, img) = if name == "run_computer_task" {
+                                // Enforce strictly ONE active computer-use task at a time!
+                                if active_bg_tasks.load(Ordering::SeqCst) > 0 {
+                                    let active_id = bg_tasks
+                                        .iter()
+                                        .find(|(_, (_, p))| p.lock().map(|g| g.status == "running").unwrap_or(false))
+                                        .map(|(k, _)| k.clone())
+                                        .unwrap_or_else(|| "unknown".to_string());
+                                    shared.log("warn", format!("Rejected concurrent run_computer_task — {active_id} is still running"));
+                                    (
+                                        json!({
+                                            "ok": false,
+                                            "error": format!("Computer-use task {active_id} is already running. Only ONE computer-use task may be active at a time — wait for its completion notification or call cancel_task({active_id}) first.")
+                                        }),
+                                        None,
+                                    )
+                                } else {
                                 let goal = args.get("goal").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                // Default to focused micro-steps (10) so Live stays in full control as planner.
                                 let max_steps = args
                                     .get("maxSteps")
                                     .and_then(|v| v.as_u64())
-                                    .map(|n| n as usize);
+                                    .map(|n| n as usize)
+                                    .or(Some(10));
                                 let tid = format!("task_{next_task_id}");
                                 next_task_id += 1;
                                 let cancel_flag = Arc::new(AtomicBool::new(false));
@@ -1326,10 +1369,11 @@ async fn run_persistent_loop(
                                         "taskId": tid,
                                         "status": "running",
                                         "goal": goal,
-                                        "note": "Task started in background. You will be auto-notified when it finishes."
+                                        "note": "Micro-task started in background. Wait silently — you will be auto-notified with a fresh screenshot when it finishes."
                                     }),
                                     None,
                                 )
+                                }
                             } else if name == "check_task_status" {
                                 let tid = args.get("taskId").and_then(|v| v.as_str()).unwrap_or("");
                                 if let Some((_, prog)) = bg_tasks.get(tid) {

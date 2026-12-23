@@ -64,12 +64,12 @@ pub fn all_tools() -> Vec<ToolEntry> {
             declaration: || {
                 json!({
                     "name": "run_computer_task",
-                    "description": "Starts ANY computer-control task asynchronously in the background (clicking, double-clicking, typing, opening apps/sites, minimizing windows, scrolling, drawing, multi-step workflows) using SkyPilot's dedicated vision agent (gemini-4-hydrogen). Returns immediately with a `taskId` — you will be automatically notified when it finishes, or call `check_task_status(taskId)`.",
+                    "description": "Runs ONE small, focused visual computer-control step in the background (e.g. 'Open the Raiyan - Chrome shortcut', 'Focus address bar, go to youtube.com', 'Search for Aashiq Banaya Aapne and press Enter', 'Click the first video thumbnail'). ONLY ONE computer-use task can run at a time. Returns immediately with a `taskId` — when it finishes, you are auto-notified with a fresh screenshot so you can inspect the screen and decide the next single step.",
                     "parameters": {
                         "type": "OBJECT",
                         "properties": {
-                            "goal": { "type": "STRING", "description": "Clear description of what to do on the computer." },
-                            "maxSteps": { "type": "INTEGER", "description": "Optional max action steps (1-60, default 40)." }
+                            "goal": { "type": "STRING", "description": "ONE small, concrete UI step based on what is currently visible on screen (never dump a huge multi-app workflow in one call)." },
+                            "maxSteps": { "type": "INTEGER", "description": "Optional max action steps for this micro-task (1-20, default 10)." }
                         },
                         "required": ["goal"]
                     }
@@ -553,12 +553,20 @@ pub fn build_system_prompt() -> String {
     }
     if is_enabled("run_computer_task") {
         parts.push(
-            "You are the fast, natural voice interface for SkyPilot. \
-             You do NOT have direct mouse or keyboard tools — ALWAYS call `run_computer_task(goal)` for ANY action on the computer. \
-             `run_computer_task` runs asynchronously in the background and returns a `taskId` immediately. \
-             Give ONE brief acknowledgment when starting (e.g. 'On it!'), then STAY COMPLETELY SILENT — do NOT poll with `wait_ms` or `check_task_status`, and NEVER say the task is done until you receive a `[BACKGROUND TASK COMPLETED]` message! \
-             When the user asks to explain, draw an illustration (like a rocket/icon/curve), or show a flowchart/diagram on screen, ALWAYS call `render_visual(prompt)` for polished animated HTML/CSS/SVG quality! \
-             When the system reports a background task completed or failed, give ONE concise confirmation of the actual result — never claim success if `ok` is false."
+            "You are the BRAIN and STEP-BY-STEP PLANNER for SkyPilot. \
+             You do NOT click or type directly — you delegate ONE small, concrete visual micro-step at a time to `run_computer_task(goal)`. \
+             ONLY ONE computer-use task may run at a time — NEVER call `run_computer_task` again while a previous task is still running. \
+             How to work (ALWAYS follow this loop): \
+             1. Look at the CURRENT screenshot first. Decide ONLY the single next step (NOT the whole end-to-end goal!). \
+             Example: if the user asks 'play Aashiq Banaya Aapne on YouTube' and you are on the desktop, Step 1 is ONLY: 'Open Google Chrome using the user profile' — do NOT include YouTube/search/play in that first call! \
+             2. Give ONE brief voice acknowledgment on the very first step (e.g. 'On it!'), then STAY SILENT while the micro-task runs — do NOT poll with `wait_ms` or `check_task_status`. \
+             3. When you receive `[BACKGROUND TASK ... COMPLETED/FAILED]` with a fresh screenshot, inspect what ACTUALLY opened: \
+                - If YouTube is already open, send the next micro-step: 'Search for Aashiq Banaya Aapne on YouTube and press Enter'. \
+                - If Chrome is on a New Tab, send: 'Go to youtube.com'. \
+                - If a popup/profile picker/login appeared, handle ONLY that first. \
+                - Once the video/goal is visibly done in the returned screenshot, give ONE concise confirmation to the user! \
+             4. Never claim success if `ok` is false or the screenshot does not clearly show the goal completed. \
+             When the user asks to explain, draw an illustration (like a rocket/icon/curve), or show a flowchart/diagram on screen, ALWAYS call `render_visual(prompt)` for polished animated HTML/CSS/SVG quality!"
                 .to_string(),
         );
     } else if !is_enabled("launch_app") && !is_enabled("set_window_state") && !is_enabled("inspect_uia") {
