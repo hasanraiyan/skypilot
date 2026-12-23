@@ -39,25 +39,30 @@ fn system_prompt() -> &'static str {
      - {\"action\":\"type\",\"text\":str,\"submit\":bool,\"reason\":str}  (set submit:true to press Enter right after typing a URL or search query) \
      - {\"action\":\"key\",\"key\":str,\"reason\":str}  (enter, escape, tab, space, backspace, up, down, left, right, n, playpause, ...) \
      - {\"action\":\"hotkey\",\"keys\":[str,...],\"reason\":str}  (e.g. [\"win\",\"down\"], [\"alt\",\"space\"], [\"ctrl\",\"l\"], [\"alt\",\"tab\"]) \
+     - {\"action\":\"focus_window\",\"hwnd\":int,\"reason\":str}  (use hwnd from OPEN_WINDOWS to bring an already-open app to front IMMEDIATELY — always prefer this over alt+tab!) \
+     - {\"action\":\"set_window_state\",\"hwnd\":int,\"state\":\"minimize\"|\"maximize\"|\"restore\",\"reason\":str} \
      - {\"action\":\"wait\",\"ms\":int,\"reason\":str} \
      - {\"action\":\"done\",\"summary\":str} \
      - {\"action\":\"fail\",\"summary\":str} \
      Rules: \
-     1. Look closely at the ACTUAL screenshot pixels — never assume an icon/button doesn't exist. \
-     2. For desktop/file icons, always use clicks:2 in a single click action. \
-     3. Verify the result in the NEXT screenshot before returning done. \
-     4. If a previous click missed (check history), adjust coordinates carefully. \
-     5. Stop and return done as soon as the goal is visibly achieved."
+     1. To switch to an already-open app listed in OPEN_WINDOWS, ALWAYS use focus_window with its exact hwnd — NEVER spam alt+tab, win+d, or win+m! \
+     2. Look closely at the ACTUAL screenshot pixels — never assume an icon/button doesn't exist. \
+     3. For desktop/file icons, always use clicks:2 in a single click action. \
+     4. After launching an app (e.g. Win+R then type with submit:true), wait ~1000ms for the window to appear before clicking or switching windows. \
+     5. Verify the result in the NEXT screenshot before returning done. \
+     6. If a previous click missed (check history), adjust coordinates carefully. \
+     7. Stop and return done as soon as the goal is visibly achieved."
 }
 
 fn compact_windows_text() -> String {
     windows_api::list_windows()
         .into_iter()
-        .take(8)
+        .take(12)
         .map(|w| {
             let star = if w.is_active { "*" } else { "" };
+            let min = if w.is_minimized { " [min]" } else { "" };
             let title: String = w.title.chars().take(42).collect();
-            format!("{}{star}: {}", w.process_name, title)
+            format!("hwnd={} {}{star}{min}: {}", w.hwnd, w.process_name, title)
         })
         .collect::<Vec<_>>()
         .join(" | ")
@@ -97,7 +102,8 @@ async fn call_grounder_model(
     let hist_text = if history.is_empty() {
         "none yet".to_string()
     } else {
-        history.join("\n")
+        let start = history.len().saturating_sub(12);
+        history[start..].join("\n")
     };
     let user_text = format!(
         "GOAL: {goal}\nOPEN_WINDOWS: {windows_info}\nRECENT_STEPS:\n{hist_text}\nPick the single best next action JSON."
@@ -324,7 +330,7 @@ pub async fn run_computer_task(
             if let Some(warn) = loop_breaker.check_and_record(&kind, &action_sig) {
                 shared.log("warn", format!("CU[{step}] loop blocked: {kind}"));
                 recorder.record_event("cu.loop_blocked", json!({ "step": step, "action": action }));
-                history.push(format!("step {step}: BLOCKED — {warn} Do NOT press the same key/hotkey again; use a different approach (e.g. Win+R to launch apps, taskbar click to switch windows)."));
+                history.push(format!("step {step}: BLOCKED — {warn} Do NOT press the same key/hotkey again; use focus_window(hwnd) to switch open apps, or Win+R to launch apps."));
                 continue;
             }
         }
@@ -351,13 +357,16 @@ pub async fn run_computer_task(
                 return res;
             }
             "click" => {
-                // NOCA-style stale-UI fencing: abort click if screen changed sharply while model was thinking.
+                // NOCA-style stale-UI fencing: only abort click on massive full-window replacement.
+                // Moderate drift (animations, hover highlights, Chrome profile picker) is logged but allowed.
                 if let Some(latest) = stream.latest() {
                     let drift = vision_policy::thumbnail_diff(&pre_thumb, &latest.thumb);
-                    if drift >= 12.0 {
+                    if drift >= 45.0 {
                         shared.log("warn", format!("CU[{step}] stale UI (drift={drift:.1}) — re-observing"));
-                        history.push(format!("step {step}: skipped stale click (screen changed while thinking, drift={drift:.1})"));
+                        history.push(format!("step {step}: skipped stale click (screen changed drastically while thinking, drift={drift:.1})"));
                         continue;
+                    } else if drift >= 12.0 {
+                        shared.log("info", format!("CU[{step}] minor UI drift={drift:.1} — proceeding with click"));
                     }
                 }
                 let nx = action.get("x").and_then(|v| v.as_i64()).unwrap_or(500);
@@ -431,7 +440,7 @@ pub async fn run_computer_task(
                         return json!({ "ok": false, "error": e, "steps": step });
                     }
                     history.push(format!("step {step}: type(\"{}\", submit=true) — {reason}", text.chars().take(40).collect::<String>()));
-                    tokio::time::sleep(Duration::from_millis(520)).await;
+                    tokio::time::sleep(Duration::from_millis(850)).await;
                 } else {
                     history.push(format!("step {step}: type(\"{}\") — {reason}", text.chars().take(40).collect::<String>()));
                     tokio::time::sleep(Duration::from_millis(180)).await;
@@ -465,6 +474,41 @@ pub async fn run_computer_task(
                 }
                 history.push(format!("step {step}: hotkey({keys:?}) — {reason}"));
                 tokio::time::sleep(Duration::from_millis(320)).await;
+            }
+            "focus_window" => {
+                let hwnd = action.get("hwnd").and_then(|v| v.as_i64()).unwrap_or(0) as isize;
+                if hwnd == 0 {
+                    history.push(format!("step {step}: focus_window failed — missing/zero hwnd"));
+                    continue;
+                }
+                match windows_api::focus_window(hwnd) {
+                    Ok(()) => {
+                        history.push(format!("step {step}: focus_window(hwnd={hwnd}) — {reason}"));
+                        tokio::time::sleep(Duration::from_millis(350)).await;
+                    }
+                    Err(e) => {
+                        shared.log("warn", format!("CU[{step}] focus_window({hwnd}) failed: {e}"));
+                        history.push(format!("step {step}: focus_window(hwnd={hwnd}) failed ({e})"));
+                    }
+                }
+            }
+            "set_window_state" => {
+                let hwnd = action.get("hwnd").and_then(|v| v.as_i64()).unwrap_or(0) as isize;
+                let st = action.get("state").and_then(|v| v.as_str()).unwrap_or("restore");
+                if hwnd == 0 {
+                    history.push(format!("step {step}: set_window_state failed — missing/zero hwnd"));
+                    continue;
+                }
+                match windows_api::set_window_state(hwnd, st) {
+                    Ok(()) => {
+                        history.push(format!("step {step}: set_window_state(hwnd={hwnd}, {st}) — {reason}"));
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                    }
+                    Err(e) => {
+                        shared.log("warn", format!("CU[{step}] set_window_state({hwnd}, {st}) failed: {e}"));
+                        history.push(format!("step {step}: set_window_state failed ({e})"));
+                    }
+                }
             }
             "wait" => {
                 let ms = action.get("ms").and_then(|v| v.as_u64()).unwrap_or(600).clamp(150, 3000);
