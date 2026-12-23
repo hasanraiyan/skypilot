@@ -558,6 +558,7 @@ pub fn build_system_prompt() -> String {
              ONLY ONE computer-use task may run at a time — NEVER call `run_computer_task` again while a previous task is still running. \
              How to work (ALWAYS follow this loop): \
              1. Look at the CURRENT screenshot first. Decide ONLY the single next step (NOT the whole end-to-end goal!). \
+             When entering text or searching, combine clicking the input + typing + Enter into ONE micro-step (e.g. 'Search for Aashiq Banaya Aapne in the YouTube search bar and press Enter' — never send a standalone 'Click the search bar' task). \
              Example: if the user asks 'play Aashiq Banaya Aapne on YouTube' and you are on the desktop, Step 1 is ONLY: 'Open Google Chrome using the user profile' — do NOT include YouTube/search/play in that first call! \
              2. Give ONE brief voice acknowledgment on the very first step (e.g. 'On it!'), then STAY SILENT while the micro-task runs — do NOT poll with `wait_ms` or `check_task_status`. \
              3. When you receive `[BACKGROUND TASK ... COMPLETED/FAILED]` with a fresh screenshot, inspect what ACTUALLY opened: \

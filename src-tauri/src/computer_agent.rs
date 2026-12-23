@@ -47,7 +47,7 @@ fn system_prompt() -> &'static str {
      Optional on ANY action: \"wait_ms\":int (0-4000) to control how long to wait after the action before the next screenshot (e.g. 2000 when launching Chrome, 1500 after loading a website). \
      Rules: \
      1. To switch to an already-open app listed in OPEN_WINDOWS, ALWAYS use focus_window with its exact hwnd — NEVER spam alt+tab, win+d, or win+m! If it stays hidden/minimized, use set_window_state with state=maximize (avoid restore so maximized windows don't shrink). \
-     2. Read LAST_ACTION_RESULT in RECENT_STEPS before acting: if screenChanged=false (diff < 1.0), your previous action did NOT take effect — look at the red crosshair showing where your LAST click actually landed, and adjust x/y toward the exact center of the target! \
+     2. Read LAST_ACTION_RESULT in RECENT_STEPS before acting: if screenChanged=false (diff < 1.0), look at the red crosshair showing where your LAST click actually landed. If the goal is only to focus/click an input or box and the crosshair is ALREADY inside it (or it shows a blue/active focus outline or cursor), return done IMMEDIATELY — do NOT click it again! Otherwise adjust x/y toward the center of the target. \
      3. If a browser/app window is small/partial (not maximized), maximize it with set_window_state(hwnd, maximize) early so buttons and search boxes are large and easy to hit. \
      4. Look closely at the ACTUAL screenshot pixels — never assume an icon/button doesn't exist. Do NOT click on an already-playing video (that pauses it). \
      5. For desktop/file icons, always use clicks:2 in a single click action. \
