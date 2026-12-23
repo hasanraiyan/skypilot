@@ -126,13 +126,13 @@ export default function App() {
 
   const scheduleCollapse = useCallback(() => {
     clearCollapseTimer();
-    if (expanded || isFocused || prompt.trim().length > 0 || state.status === "active") {
+    if (expanded || isFocused || prompt.trim().length > 0) {
       return;
     }
     collapseTimer.current = window.setTimeout(() => {
       setCollapsed(true);
     }, 650);
-  }, [clearCollapseTimer, expanded, isFocused, prompt, state.status]);
+  }, [clearCollapseTimer, expanded, isFocused, prompt]);
 
   const toggleExpanded = useCallback(
     async (force?: boolean) => {
@@ -241,6 +241,8 @@ export default function App() {
     }
 
     setPrompt("");
+    setIsFocused(false);
+    setCollapsed(true);
     try {
       await invoke<boolean>("run_agent_prompt", {
         prompt: text.length > 0 ? text : null,
@@ -292,6 +294,18 @@ export default function App() {
       setError(String(e));
     }
   };
+
+  useEffect(() => {
+    if (
+      state.activity === "working" &&
+      !expanded &&
+      prompt.trim().length === 0
+    ) {
+      clearCollapseTimer();
+      setIsFocused(false);
+      setCollapsed(true);
+    }
+  }, [clearCollapseTimer, expanded, prompt, state.activity]);
 
   const isOpen = !collapsed || expanded;
 

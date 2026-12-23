@@ -138,6 +138,22 @@ body,
   transition: opacity 120ms ease, transform 160ms ease;
 }
 
+.morph-pill.active.working .orb-logo,
+.morph-pill.active.speaking .orb-logo {
+  color: #2563eb;
+  animation: orb-working 1.3s ease-in-out infinite;
+}
+
+.morph-pill.active.listening .orb-logo {
+  color: #10b981;
+  animation: orb-working 1.1s ease-in-out infinite;
+}
+
+@keyframes orb-working {
+  0%, 100% { transform: scale(0.95); }
+  50% { transform: scale(1.12); }
+}
+
 .pill-content {
   display: flex;
   align-items: center;
