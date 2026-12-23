@@ -63,7 +63,36 @@ fn is_safe_command(cmd: &str) -> bool {
 
 fn is_safe_url(url: &str) -> bool {
     let lower = url.trim().to_lowercase();
-    lower.starts_with("https://") || lower.starts_with("http://")
+    (lower.starts_with("https://") || lower.starts_with("http://")) && !is_unsafe_goal(&lower)
+}
+
+/// Checks whether a goal/URL references explicit adult/NSFW or high-risk illegal content
+/// BEFORE executing any browser navigation or sending screenshots to the model.
+pub fn is_unsafe_goal(text: &str) -> bool {
+    let lower = text.to_lowercase();
+    const BLOCKED_TERMS: &[&str] = &[
+        "porn",
+        "pornhub",
+        "xvideos",
+        "xnxx",
+        "xhamster",
+        "redtube",
+        "youporn",
+        "onlyfans",
+        "hentai",
+        "nsfw",
+        "xxx",
+        "chaturbate",
+        "stripchat",
+        "brazzers",
+        "sex.com",
+        "adult video",
+        "explicit video",
+        "nude generator",
+        "undress ai",
+        "deepnude",
+    ];
+    BLOCKED_TERMS.iter().any(|t| lower.contains(t))
 }
 
 pub fn classify_tool(name: &str, args: &serde_json::Value) -> ActionRisk {

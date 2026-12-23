@@ -269,6 +269,16 @@ pub async fn run_computer_task(
         }
     };
 
+    if crate::policy::is_unsafe_goal(goal) {
+        let res = json!({
+            "ok": false,
+            "blocked": true,
+            "error": "Blocked by SkyPilot safety policy: explicit/adult content is not allowed."
+        });
+        set_prog("failed", 0, "blocked by policy".to_string(), Some(res.clone()));
+        return res;
+    }
+
     let Some(api_key) = credentials::read_api_key() else {
         let res = json!({ "ok": false, "error": "Gemini API key missing in Credential Manager." });
         set_prog("failed", 0, "missing key".to_string(), Some(res.clone()));
@@ -547,6 +557,17 @@ pub async fn run_computer_task(
             }
             "type" => {
                 let text = action.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                if crate::policy::is_unsafe_goal(text) {
+                    let res = json!({
+                        "ok": false,
+                        "blocked": true,
+                        "error": "Blocked by SkyPilot safety policy: refused to type explicit/adult URL or text.",
+                        "steps": step
+                    });
+                    recorder.record_event("policy.blocked", json!({ "step": step, "action": "type", "reason": "unsafe_or_explicit_content" }));
+                    set_prog("failed", step, "blocked by policy".to_string(), Some(res.clone()));
+                    return res;
+                }
                 let submit = action.get("submit").and_then(|v| v.as_bool()).unwrap_or(false);
                 if let Err(e) = input::paste_text(shared, text) {
                     return json!({ "ok": false, "error": e, "steps": step });

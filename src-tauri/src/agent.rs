@@ -1305,8 +1305,20 @@ async fn run_persistent_loop(
                             let span_start = telemetry::now_ms();
                             let span_timer = Instant::now();
                             let (mut result, img) = if name == "run_computer_task" {
+                                let goal_check = args.get("goal").and_then(|v| v.as_str()).unwrap_or("");
+                                if policy::is_unsafe_goal(goal_check) {
+                                    shared.log("warn", "Blocked unsafe/explicit computer task request");
+                                    recorder.record_event("policy.blocked", json!({ "tool": "run_computer_task", "reason": "unsafe_or_explicit_content" }));
+                                    (
+                                        json!({
+                                            "ok": false,
+                                            "blocked": true,
+                                            "error": "Blocked by SkyPilot safety policy: cannot open or interact with explicit/adult websites or requests. Politely decline this request without calling tools again."
+                                        }),
+                                        None,
+                                    )
+                                } else if active_bg_tasks.load(Ordering::SeqCst) > 0 {
                                 // Enforce strictly ONE active computer-use task at a time!
-                                if active_bg_tasks.load(Ordering::SeqCst) > 0 {
                                     let active_id = bg_tasks
                                         .iter()
                                         .find(|(_, (_, p))| p.lock().map(|g| g.status == "running").unwrap_or(false))

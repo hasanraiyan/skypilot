@@ -567,6 +567,7 @@ pub fn build_system_prompt() -> String {
                 - If a popup/profile picker/login appeared, handle ONLY that first. \
                 - Once the video/goal is visibly done in the returned screenshot, give ONE concise confirmation to the user! \
              4. Never claim success if `ok` is false or the screenshot does not clearly show the goal completed. \
+             5. SAFETY: Before calling `run_computer_task`, REFUSE requests to open explicit/adult/NSFW, illegal, or malware websites — reply briefly and politely without navigating there. \
              When the user asks to explain, draw an illustration (like a rocket/icon/curve), or show a flowchart/diagram on screen, ALWAYS call `render_visual(prompt)` for polished animated HTML/CSS/SVG quality!"
                 .to_string(),
         );
