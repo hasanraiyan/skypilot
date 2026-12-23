@@ -1,22 +1,39 @@
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionSummary {
+    pub id: String,
+    pub dir: String,
+    pub started_ms: u64,
+    pub has_video: bool,
+    pub video_path: Option<String>,
+    pub frame_count: usize,
+    pub event_count: usize,
+}
 
 /// Per-session debug recorder writing everything to ONE folder:
 ///   %LOCALAPPDATA%\SkyPilot\sessions\<start_ms>\
 ///     events.jsonl   — chronological timeline of every prompt, tool(args+result),
 ///                      vision frame metadata, token usage, loop warnings, and AI speech
 ///     frames\*.jpg   — exact image bytes sent to Gemini Live
+///     session.mp4    — smooth live desktop recording (when ffmpeg is installed)
 pub struct SessionRecorder {
     dir: Option<PathBuf>,
     frames_dir: Option<PathBuf>,
     seq: AtomicU64,
     frame_seq: AtomicU64,
+    video_child: Mutex<Option<Child>>,
 }
 
 impl SessionRecorder {
@@ -26,12 +43,15 @@ impl SessionRecorder {
         if let Some(ref fdir) = frames_dir {
             let _ = fs::create_dir_all(fdir);
         }
-        Self {
+        let rec = Self {
             dir,
             frames_dir,
             seq: AtomicU64::new(0),
             frame_seq: AtomicU64::new(0),
-        }
+            video_child: Mutex::new(None),
+        };
+        rec.start_video();
+        rec
     }
 
     #[cfg(test)]
@@ -43,7 +63,78 @@ impl SessionRecorder {
             frames_dir: Some(frames_dir),
             seq: AtomicU64::new(0),
             frame_seq: AtomicU64::new(0),
+            video_child: Mutex::new(None),
         }
+    }
+
+    fn start_video(&self) {
+        let Some(ref dir) = self.dir else { return };
+        let Some(ffmpeg) = find_ffmpeg() else {
+            self.record_event("video.skipped", json!({ "reason": "ffmpeg not found" }));
+            return;
+        };
+        let out_path = dir.join("session.mp4");
+        let mut cmd = Command::new(&ffmpeg);
+        cmd.args([
+            "-y",
+            "-loglevel", "error",
+            "-f", "gdigrab",
+            "-framerate", "15",
+            "-draw_mouse", "1",
+            "-i", "desktop",
+            "-vf", "scale=1280:-2",
+            "-c:v", "libx264",
+            "-preset", "ultrafast",
+            "-crf", "28",
+            "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart",
+        ])
+        .arg(&out_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+        #[cfg(target_os = "windows")]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        match cmd.spawn() {
+            Ok(child) => {
+                if let Ok(mut g) = self.video_child.lock() {
+                    *g = Some(child);
+                }
+                self.record_event("video.start", json!({ "file": "session.mp4", "fps": 15 }));
+            }
+            Err(e) => {
+                self.record_event("video.error", json!({ "error": e.to_string() }));
+            }
+        }
+    }
+
+    pub fn stop_video(&self) {
+        let child_opt = self.video_child.lock().ok().and_then(|mut g| g.take());
+        let Some(mut child) = child_opt else { return };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(b"q\n");
+            let _ = stdin.flush();
+        }
+        // Give ffmpeg up to ~2.5s to flush MP4 moov atom cleanly.
+        for _ in 0..25 {
+            match child.try_wait() {
+                Ok(Some(_)) => {
+                    self.record_event("video.stop", json!({ "file": "session.mp4" }));
+                    return;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(100)),
+                Err(_) => break,
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        self.record_event("video.stop", json!({ "file": "session.mp4", "forced": true }));
     }
 
     pub fn dir_display(&self) -> Option<String> {
@@ -95,6 +186,91 @@ impl SessionRecorder {
         }
         self.record_event("vision.sent", meta);
     }
+}
+
+impl Drop for SessionRecorder {
+    fn drop(&mut self) {
+        self.stop_video();
+    }
+}
+
+pub fn sessions_root_path() -> Option<PathBuf> {
+    sessions_root()
+}
+
+pub fn list_sessions(limit: usize) -> Vec<SessionSummary> {
+    let Some(root) = sessions_root() else {
+        return Vec::new();
+    };
+    let Ok(entries) = fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mut items = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let id = entry.file_name().to_string_lossy().to_string();
+        let started_ms = id
+            .split('_')
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let video = path.join("session.mp4");
+        let has_video = video.is_file();
+        let frame_count = fs::read_dir(path.join("frames"))
+            .map(|rd| rd.flatten().count())
+            .unwrap_or(0);
+        let event_count = fs::read_to_string(path.join("events.jsonl"))
+            .map(|s| s.lines().count())
+            .unwrap_or(0);
+        items.push(SessionSummary {
+            id,
+            dir: path.display().to_string(),
+            started_ms,
+            has_video,
+            video_path: has_video.then(|| video.display().to_string()),
+            frame_count,
+            event_count,
+        });
+    }
+    items.sort_by(|a, b| b.started_ms.cmp(&a.started_ms));
+    items.truncate(limit);
+    items
+}
+
+fn find_ffmpeg() -> Option<PathBuf> {
+    if let Ok(status) = Command::new("ffmpeg")
+        .arg("-version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+    {
+        if status.success() {
+            return Some(PathBuf::from("ffmpeg"));
+        }
+    }
+    // Check common WinGet Gyan.FFmpeg install location (useful before PATH refreshes).
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let pkg_root = PathBuf::from(local).join("Microsoft").join("WinGet").join("Packages");
+        if let Ok(entries) = fs::read_dir(&pkg_root) {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.starts_with("Gyan.FFmpeg") {
+                    if let Ok(subs) = fs::read_dir(e.path()) {
+                        for sub in subs.flatten() {
+                            let cand = sub.path().join("bin").join("ffmpeg.exe");
+                            if cand.is_file() {
+                                return Some(cand);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 fn sessions_root() -> Option<PathBuf> {

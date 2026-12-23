@@ -497,11 +497,36 @@ pub fn run() {
             set_capture_visibility,
             get_user_context,
             save_user_context,
+            list_sessions,
+            open_session_path,
             run_agent_prompt,
             run_notepad_smoke_test
         ])
         .run(tauri::generate_context!())
         .expect("error while running SkyPilot");
+}
+
+#[tauri::command]
+fn list_sessions() -> Vec<session_recorder::SessionSummary> {
+    session_recorder::list_sessions(25)
+}
+
+#[tauri::command]
+fn open_session_path(path: String) -> Result<(), String> {
+    let Some(root) = session_recorder::sessions_root_path() else {
+        return Err("Sessions directory unavailable.".to_string());
+    };
+    let target = std::path::PathBuf::from(&path);
+    let root_canon = std::fs::canonicalize(&root).map_err(|e| e.to_string())?;
+    let target_canon = std::fs::canonicalize(&target).map_err(|e| e.to_string())?;
+    if !target_canon.starts_with(&root_canon) {
+        return Err("Refused to open path outside SkyPilot sessions folder.".to_string());
+    }
+    Command::new("explorer")
+        .arg(&target_canon)
+        .spawn()
+        .map_err(|e| format!("Could not open path: {e}"))?;
+    Ok(())
 }
 
 #[tauri::command]

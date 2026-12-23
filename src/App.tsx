@@ -38,6 +38,18 @@ export default function App() {
   const [showInRecording, setShowInRecording] = useState(false);
   const [userContext, setUserContext] = useState("");
   const [ctxSaved, setCtxSaved] = useState(false);
+  const [panelTab, setPanelTab] = useState<"settings" | "sessions">("settings");
+  const [sessions, setSessions] = useState<
+    Array<{
+      id: string;
+      dir: string;
+      startedMs: number;
+      hasVideo: boolean;
+      videoPath: string | null;
+      frameCount: number;
+      eventCount: number;
+    }>
+  >([]);
   const [mics, setMics] = useState<string[]>([]);
   const [speakers, setSpeakers] = useState<string[]>([]);
   const [selectedMic, setSelectedMic] = useState<string>(
@@ -127,6 +139,7 @@ export default function App() {
         await resizeForMode("panel");
         invoke<string[]>("list_mics").then(setMics).catch(() => {});
         invoke<string[]>("list_speakers").then(setSpeakers).catch(() => {});
+        invoke<typeof sessions>("list_sessions").then(setSessions).catch(() => {});
       } else {
         await resizeForMode("pill");
       }
@@ -298,8 +311,82 @@ export default function App() {
             </button>
           </div>
 
+          <div className="oneui-tabs">
+            <button
+              className={`oneui-tab ${panelTab === "settings" ? "active" : ""}`}
+              onClick={() => setPanelTab("settings")}
+            >
+              Settings
+            </button>
+            <button
+              className={`oneui-tab ${panelTab === "sessions" ? "active" : ""}`}
+              onClick={() => {
+                setPanelTab("sessions");
+                invoke<typeof sessions>("list_sessions").then(setSessions).catch(() => {});
+              }}
+            >
+              Sessions{sessions.length > 0 ? ` (${sessions.length})` : ""}
+            </button>
+          </div>
+
           <div className="oneui-body">
             {error && <div className="error-box">{error}</div>}
+
+            {panelTab === "sessions" ? (
+              <div className="session-list">
+                {sessions.length === 0 ? (
+                  <div className="session-empty">
+                    No recorded sessions yet. Start a session to capture video &amp; events.
+                  </div>
+                ) : (
+                  sessions.map((s) => (
+                    <div key={s.id} className="session-row">
+                      <div className="session-meta">
+                        <span className="session-time">
+                          {s.startedMs
+                            ? new Date(s.startedMs).toLocaleString(undefined, {
+                                month: "short",
+                                day: "numeric",
+                                hour: "2-digit",
+                                minute: "2-digit",
+                              })
+                            : s.id}
+                        </span>
+                        <span className="session-sub">
+                          {s.hasVideo ? "MP4 · " : ""}
+                          {s.frameCount} frames · {s.eventCount} events
+                        </span>
+                      </div>
+                      <div className="session-actions">
+                        {s.hasVideo && s.videoPath && (
+                          <button
+                            className="oneui-btn-primary"
+                            onClick={() =>
+                              invoke("open_session_path", { path: s.videoPath }).catch((err) =>
+                                setError(String(err)),
+                              )
+                            }
+                          >
+                            Play
+                          </button>
+                        )}
+                        <button
+                          className="oneui-btn-ghost"
+                          onClick={() =>
+                            invoke("open_session_path", { path: s.dir }).catch((err) =>
+                              setError(String(err)),
+                            )
+                          }
+                        >
+                          Folder
+                        </button>
+                      </div>
+                    </div>
+                  ))
+                )}
+              </div>
+            ) : (
+              <>
 
             <div className="oneui-group">
               <div className="oneui-label">Model &amp; API Key</div>
@@ -489,6 +576,8 @@ export default function App() {
             <div className="oneui-footer">
               <span>{hotkeyLabel}</span> toggle · <span>Ctrl+,</span> settings · <span>Esc×2</span> stop
             </div>
+              </>
+            )}
           </div>
         </div>
       )}
