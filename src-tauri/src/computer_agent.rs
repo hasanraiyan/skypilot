@@ -139,9 +139,16 @@ async fn call_grounder_model(
         let start = history.len().saturating_sub(12);
         history[start..].join("\n")
     };
-    let user_text = format!(
-        "GOAL: {goal}\nOPEN_WINDOWS: {windows_info}\nRECENT_STEPS:\n{hist_text}\nPick the single best next action JSON."
-    );
+    let user_ctx = credentials::read_user_context();
+    let user_text = if user_ctx.is_empty() {
+        format!(
+            "GOAL: {goal}\nOPEN_WINDOWS: {windows_info}\nRECENT_STEPS:\n{hist_text}\nPick the single best next action JSON."
+        )
+    } else {
+        format!(
+            "USER_PREFERENCES: {user_ctx}\nGOAL: {goal}\nOPEN_WINDOWS: {windows_info}\nRECENT_STEPS:\n{hist_text}\nPick the single best next action JSON."
+        )
+    };
     let mut gen_cfg = json!({
         "responseMimeType": "application/json",
         "temperature": 0.1

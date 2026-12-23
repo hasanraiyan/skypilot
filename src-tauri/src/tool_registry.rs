@@ -571,6 +571,11 @@ pub fn build_system_prompt() -> String {
         );
     }
 
+    let user_ctx = crate::credentials::read_user_context();
+    if !user_ctx.is_empty() {
+        parts.push(format!("USER_PREFERENCES: {user_ctx}"));
+    }
+
     parts.join(" ")
 }
 

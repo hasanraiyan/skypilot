@@ -88,3 +88,32 @@ pub fn delete_api_key() -> Result<(), String> {
     }
     Ok(())
 }
+
+fn user_context_path() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    Some(std::path::PathBuf::from(base).join("SkyPilot").join("user_context.txt"))
+}
+
+/// Reads optional local user preferences (name, preferred Chrome profile, tone, etc.).
+/// Stored locally in `%LOCALAPPDATA%\SkyPilot\user_context.txt` (never secrets).
+pub fn read_user_context() -> String {
+    let Some(path) = user_context_path() else {
+        return String::new();
+    };
+    std::fs::read_to_string(path)
+        .map(|s| s.trim().chars().take(400).collect())
+        .unwrap_or_default()
+}
+
+/// Saves optional local user preferences (capped at 400 chars).
+pub fn save_user_context(text: &str) -> Result<String, String> {
+    let Some(path) = user_context_path() else {
+        return Err("LOCALAPPDATA not set.".to_string());
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let cleaned: String = text.trim().chars().take(400).collect();
+    std::fs::write(&path, &cleaned).map_err(|e| format!("Could not save user context: {e}"))?;
+    Ok(cleaned)
+}

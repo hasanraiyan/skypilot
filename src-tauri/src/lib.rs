@@ -495,6 +495,8 @@ pub fn run() {
             test_microphone,
             set_mic_muted,
             set_capture_visibility,
+            get_user_context,
+            save_user_context,
             run_agent_prompt,
             run_notepad_smoke_test
         ])
@@ -503,9 +505,28 @@ pub fn run() {
 }
 
 #[tauri::command]
+fn get_user_context() -> String {
+    credentials::read_user_context()
+}
+
+#[tauri::command]
+fn save_user_context(ctx: State<'_, AppCtx>, text: String) -> Result<String, String> {
+    let saved = credentials::save_user_context(&text)?;
+    ctx.shared.log(
+        "info",
+        if saved.is_empty() {
+            "User context cleared".to_string()
+        } else {
+            format!("User context saved ({} chars)", saved.len())
+        },
+    );
+    Ok(saved)
+}
+
+#[tauri::command]
 fn set_capture_visibility(
     app: tauri::AppHandle,
-    state: tauri::State<'_, SharedState>,
+    ctx: State<'_, AppCtx>,
     visible: bool,
 ) -> Result<bool, String> {
     use windows::Win32::Foundation::HWND;
@@ -532,7 +553,7 @@ fn set_capture_visibility(
     } else {
         "Screen recording visibility OFF (WDA_EXCLUDEFROMCAPTURE)"
     };
-    state.log("info", msg);
+    ctx.shared.log("info", msg);
     Ok(visible)
 }
 

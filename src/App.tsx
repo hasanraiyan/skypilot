@@ -36,6 +36,8 @@ export default function App() {
   const [modelId, setModelId] = useState("gemini-4-live");
   const [liveScreen, setLiveScreen] = useState(true);
   const [showInRecording, setShowInRecording] = useState(false);
+  const [userContext, setUserContext] = useState("");
+  const [ctxSaved, setCtxSaved] = useState(false);
   const [mics, setMics] = useState<string[]>([]);
   const [speakers, setSpeakers] = useState<string[]>([]);
   const [selectedMic, setSelectedMic] = useState<string>(
@@ -52,7 +54,7 @@ export default function App() {
 
   const PILL_W = 448;
   const PILL_H = 68;
-  const PANEL_H = 496;
+  const PANEL_H = 560;
 
   const resizeForMode = useCallback(async (mode: "pill" | "panel", dockTop = false) => {
     try {
@@ -135,6 +137,7 @@ export default function App() {
   useEffect(() => {
     invoke<StateSnapshot>("get_state").then(setState).catch(() => {});
     invoke<boolean>("has_gemini_api_key").then(setHasKey).catch(() => {});
+    invoke<string>("get_user_context").then(setUserContext).catch(() => {});
     invoke<string[]>("list_mics").then(setMics).catch(() => {});
     invoke<string[]>("list_speakers").then(setSpeakers).catch(() => {});
     resizeForMode("pill", true);
@@ -396,6 +399,41 @@ export default function App() {
                   </option>
                 ))}
               </select>
+            </div>
+
+            <div className="oneui-group">
+              <div className="oneui-label">About you</div>
+              <textarea
+                className="oneui-field"
+                rows={2}
+                maxLength={400}
+                placeholder="e.g. Name: Raiyan Hasan (pick Raiyan Chrome profile). Prefer Chrome, short Hinglish replies."
+                value={userContext}
+                onChange={(e) => {
+                  setUserContext(e.target.value);
+                  setCtxSaved(false);
+                }}
+                style={{ resize: "none", fontFamily: "inherit", lineHeight: 1.35 }}
+              />
+              <div className="oneui-key-row">
+                <span className="oneui-hint" style={{ flex: 1 }}>
+                  Local only · No passwords or API keys.
+                </span>
+                <button
+                  className="oneui-btn-primary"
+                  onClick={() => {
+                    invoke<string>("save_user_context", { text: userContext })
+                      .then((saved) => {
+                        setUserContext(saved);
+                        setCtxSaved(true);
+                        window.setTimeout(() => setCtxSaved(false), 1800);
+                      })
+                      .catch((err) => setError(String(err)));
+                  }}
+                >
+                  {ctxSaved ? "Saved" : "Save"}
+                </button>
+              </div>
             </div>
 
             <div className="oneui-group oneui-toggles">
