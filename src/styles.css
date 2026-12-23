@@ -951,3 +951,147 @@ body,
   color: #6b7280;
   padding: 28px 12px;
 }
+
+.waterfall-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.waterfall-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.waterfall-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: #4b5563;
+  font-variant-numeric: tabular-nums;
+}
+
+.waterfall-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 390px;
+  overflow-y: auto;
+  scrollbar-width: none;
+}
+.waterfall-list::-webkit-scrollbar {
+  display: none;
+}
+
+.wf-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 8px 10px;
+  border-radius: 12px;
+  background: #ffffff;
+  border: 1px solid rgba(0, 0, 0, 0.06);
+}
+.wf-card.reply {
+  background: rgba(37, 99, 235, 0.06);
+  border-color: rgba(37, 99, 235, 0.14);
+}
+.wf-card.done {
+  background: rgba(16, 185, 129, 0.08);
+  border-color: rgba(16, 185, 129, 0.2);
+}
+.wf-card.warn {
+  background: rgba(245, 158, 11, 0.09);
+  border-color: rgba(245, 158, 11, 0.22);
+}
+
+.wf-card-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 6px;
+}
+
+.wf-badge {
+  font-size: 10.5px;
+  font-weight: 700;
+  color: #111827;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.wf-badge.info { color: #1d4ed8; }
+.wf-badge.ok { color: #047857; }
+.wf-badge.warn { color: #b45309; }
+
+.wf-model {
+  font-size: 10px;
+  color: #6b7280;
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.wf-bar-track {
+  display: flex;
+  width: 100%;
+  height: 5px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.07);
+  overflow: hidden;
+}
+
+.wf-bar-think {
+  height: 100%;
+  background: #2563eb;
+}
+
+.wf-bar-settle {
+  height: 100%;
+  background: #60a5fa;
+}
+
+.wf-meta-row {
+  display: flex;
+  justify-content: space-between;
+  font-size: 10px;
+  color: #6b7280;
+}
+
+.wf-fb-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.wf-fb-chip {
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 2px 6px;
+  border-radius: 999px;
+}
+.wf-fb-chip.ok {
+  color: #065f46;
+  background: rgba(16, 185, 129, 0.15);
+}
+.wf-fb-chip.warn {
+  color: #92400e;
+  background: rgba(245, 158, 11, 0.18);
+}
+
+.wf-fb-win {
+  font-size: 10px;
+  color: #374151;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 240px;
+}
+
+.wf-reason,
+.wf-desc {
+  font-size: 10.5px;
+  color: #4b5563;
+  line-height: 1.3;
+}

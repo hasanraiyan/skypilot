@@ -498,6 +498,7 @@ pub fn run() {
             get_user_context,
             save_user_context,
             list_sessions,
+            get_session_events,
             open_session_path,
             run_agent_prompt,
             run_notepad_smoke_test
@@ -509,6 +510,28 @@ pub fn run() {
 #[tauri::command]
 fn list_sessions() -> Vec<session_recorder::SessionSummary> {
     session_recorder::list_sessions(25)
+}
+
+#[tauri::command]
+fn get_session_events(id: String) -> Result<Vec<serde_json::Value>, String> {
+    let Some(root) = session_recorder::sessions_root_path() else {
+        return Err("Sessions directory unavailable.".to_string());
+    };
+    if id.contains('/') || id.contains('\\') || id.contains("..") {
+        return Err("Invalid session id.".to_string());
+    }
+    let events_path = root.join(&id).join("events.jsonl");
+    if !events_path.is_file() {
+        return Ok(Vec::new());
+    }
+    let raw = std::fs::read_to_string(&events_path).map_err(|e| e.to_string())?;
+    let mut events = Vec::new();
+    for line in raw.lines() {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
+            events.push(v);
+        }
+    }
+    Ok(events)
 }
 
 #[tauri::command]

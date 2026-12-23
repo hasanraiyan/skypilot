@@ -50,6 +50,10 @@ export default function App() {
       eventCount: number;
     }>
   >([]);
+  const [selectedSessionId, setSelectedSessionId] = useState<string | null>(null);
+  const [sessionEvents, setSessionEvents] = useState<
+    Array<{ seq: number; tsMs: number; kind: string; data: Record<string, any> }>
+  >([]);
   const [mics, setMics] = useState<string[]>([]);
   const [speakers, setSpeakers] = useState<string[]>([]);
   const [selectedMic, setSelectedMic] = useState<string>(
@@ -333,58 +337,200 @@ export default function App() {
             {error && <div className="error-box">{error}</div>}
 
             {panelTab === "sessions" ? (
-              <div className="session-list">
-                {sessions.length === 0 ? (
-                  <div className="session-empty">
-                    No recorded sessions yet. Start a session to capture video &amp; events.
+              selectedSessionId ? (
+                <div className="waterfall-wrap">
+                  <div className="waterfall-head">
+                    <button
+                      className="oneui-btn-ghost"
+                      onClick={() => {
+                        setSelectedSessionId(null);
+                        setSessionEvents([]);
+                      }}
+                    >
+                      ← Back
+                    </button>
+                    <span className="waterfall-title">{selectedSessionId.split("_")[0]}</span>
+                    <button
+                      className="oneui-btn-ghost"
+                      onClick={() =>
+                        invoke<typeof sessionEvents>("get_session_events", { id: selectedSessionId })
+                          .then(setSessionEvents)
+                          .catch((err) => setError(String(err)))
+                      }
+                    >
+                      ↻
+                    </button>
                   </div>
-                ) : (
-                  sessions.map((s) => (
-                    <div key={s.id} className="session-row">
-                      <div className="session-meta">
-                        <span className="session-time">
-                          {s.startedMs
-                            ? new Date(s.startedMs).toLocaleString(undefined, {
-                                month: "short",
-                                day: "numeric",
-                                hour: "2-digit",
-                                minute: "2-digit",
-                              })
-                            : s.id}
-                        </span>
-                        <span className="session-sub">
-                          {s.hasVideo ? "MP4 · " : ""}
-                          {s.frameCount} frames · {s.eventCount} events
-                        </span>
-                      </div>
-                      <div className="session-actions">
-                        {s.hasVideo && s.videoPath && (
+                  <div className="waterfall-list">
+                    {(() => {
+                      const feedbackByStep = new Map<number, Record<string, any>>();
+                      for (const ev of sessionEvents) {
+                        if (ev.kind === "cu.feedback" && typeof ev.data?.step === "number") {
+                          feedbackByStep.set(ev.data.step, ev.data);
+                        }
+                      }
+                      const rows = sessionEvents.filter((ev) =>
+                        ["cu.action", "cu.loop_blocked", "cu.done", "cu.fail", "cu.error", "cu.cancelled", "ai.reply"].includes(ev.kind),
+                      );
+                      const maxMs = Math.max(
+                        1500,
+                        ...rows.map((ev) => Number(ev.data?.latencyMs || 0)),
+                      );
+                      if (rows.length === 0) {
+                        return <div className="session-empty">No action events recorded.</div>;
+                      }
+                      return rows.map((ev) => {
+                        if (ev.kind === "ai.reply") {
+                          return (
+                            <div key={ev.seq} className="wf-card reply">
+                              <span className="wf-badge info">Live</span>
+                              <span className="wf-desc">{String(ev.data?.text || "")}</span>
+                            </div>
+                          );
+                        }
+                        if (ev.kind === "cu.loop_blocked") {
+                          return (
+                            <div key={ev.seq} className="wf-card warn">
+                              <div className="wf-card-top">
+                                <span className="wf-badge warn">#{ev.data?.step} LOOP</span>
+                                <span className="wf-model">{String(ev.data?.action?.action || "")}</span>
+                              </div>
+                              <span className="wf-desc">Blocked repeated action</span>
+                            </div>
+                          );
+                        }
+                        if (ev.kind === "cu.done" || ev.kind === "cu.fail" || ev.kind === "cu.error" || ev.kind === "cu.cancelled") {
+                          const ok = ev.kind === "cu.done";
+                          return (
+                            <div key={ev.seq} className={`wf-card ${ok ? "done" : "warn"}`}>
+                              <div className="wf-card-top">
+                                <span className={`wf-badge ${ok ? "ok" : "warn"}`}>
+                                  {ev.kind.replace("cu.", "").toUpperCase()}
+                                </span>
+                                <span className="wf-model">{ev.data?.steps ?? ev.data?.step ?? ""} steps</span>
+                              </div>
+                              <span className="wf-desc">{String(ev.data?.summary || ev.data?.errors?.join?.(" | ") || "")}</span>
+                            </div>
+                          );
+                        }
+                        const step = Number(ev.data?.step || 0);
+                        const act = (ev.data?.action || {}) as Record<string, any>;
+                        const latencyMs = Number(ev.data?.latencyMs || 0);
+                        const fb = feedbackByStep.get(step);
+                        const settleMs = Number(fb?.settleMs || 0);
+                        const pct = Math.min(100, Math.round((latencyMs / maxMs) * 100));
+                        const settlePct = Math.min(100 - pct, Math.round((settleMs / maxMs) * 100));
+                        const coord =
+                          typeof act.x === "number" && typeof act.y === "number"
+                            ? ` (${act.x},${act.y})`
+                            : act.hwnd
+                              ? ` hwnd=${act.hwnd}`
+                              : act.text
+                                ? ` "${String(act.text).slice(0, 22)}"`
+                                : Array.isArray(act.keys)
+                                  ? ` [${act.keys.join("+")}]`
+                                  : act.key
+                                    ? ` ${act.key}`
+                                    : "";
+                        return (
+                          <div key={ev.seq} className="wf-card">
+                            <div className="wf-card-top">
+                              <span className="wf-badge step">#{step} {String(act.action || "")}{coord}</span>
+                              <span className="wf-model">{latencyMs}ms</span>
+                            </div>
+                            <div className="wf-bar-track">
+                              <div className="wf-bar-think" style={{ width: `${Math.max(4, pct)}%` }} />
+                              {settleMs > 0 && (
+                                <div className="wf-bar-settle" style={{ width: `${Math.max(2, settlePct)}%` }} />
+                              )}
+                            </div>
+                            <div className="wf-meta-row">
+                              <span>{String(ev.data?.model || "")}</span>
+                              {settleMs > 0 && <span>wait {settleMs}ms</span>}
+                            </div>
+                            {fb && (
+                              <div className="wf-fb-row">
+                                <span className={`wf-fb-chip ${fb.screenChanged ? "ok" : "warn"}`}>
+                                  {fb.screenChanged ? `CHANGED diff=${fb.diff}` : `NO CHANGE diff=${fb.diff}`}
+                                </span>
+                                <span className="wf-fb-win">
+                                  {fb.isMinimized ? "[min] " : fb.isMaximized ? "[max] " : ""}
+                                  {String(fb.activeWindow || "")}
+                                </span>
+                              </div>
+                            )}
+                            {act.reason && <div className="wf-reason">{String(act.reason)}</div>}
+                          </div>
+                        );
+                      });
+                    })()}
+                  </div>
+                </div>
+              ) : (
+                <div className="session-list">
+                  {sessions.length === 0 ? (
+                    <div className="session-empty">
+                      No recorded sessions yet. Start a session to capture video &amp; events.
+                    </div>
+                  ) : (
+                    sessions.map((s) => (
+                      <div key={s.id} className="session-row">
+                        <div className="session-meta">
+                          <span className="session-time">
+                            {s.startedMs
+                              ? new Date(s.startedMs).toLocaleString(undefined, {
+                                  month: "short",
+                                  day: "numeric",
+                                  hour: "2-digit",
+                                  minute: "2-digit",
+                                })
+                              : s.id}
+                          </span>
+                          <span className="session-sub">
+                            {s.hasVideo ? "MP4 · " : ""}
+                            {s.frameCount} frames · {s.eventCount} events
+                          </span>
+                        </div>
+                        <div className="session-actions">
+                          {s.hasVideo && s.videoPath && (
+                            <button
+                              className="oneui-btn-primary"
+                              onClick={() =>
+                                invoke("open_session_path", { path: s.videoPath }).catch((err) =>
+                                  setError(String(err)),
+                                )
+                              }
+                            >
+                              Play
+                            </button>
+                          )}
                           <button
-                            className="oneui-btn-primary"
+                            className="oneui-btn-ghost"
+                            onClick={() => {
+                              setSelectedSessionId(s.id);
+                              invoke<typeof sessionEvents>("get_session_events", { id: s.id })
+                                .then(setSessionEvents)
+                                .catch((err) => setError(String(err)));
+                            }}
+                          >
+                            Details
+                          </button>
+                          <button
+                            className="oneui-btn-ghost"
                             onClick={() =>
-                              invoke("open_session_path", { path: s.videoPath }).catch((err) =>
+                              invoke("open_session_path", { path: s.dir }).catch((err) =>
                                 setError(String(err)),
                               )
                             }
                           >
-                            Play
+                            Folder
                           </button>
-                        )}
-                        <button
-                          className="oneui-btn-ghost"
-                          onClick={() =>
-                            invoke("open_session_path", { path: s.dir }).catch((err) =>
-                              setError(String(err)),
-                            )
-                          }
-                        >
-                          Folder
-                        </button>
+                        </div>
                       </div>
-                    </div>
-                  ))
-                )}
-              </div>
+                    ))
+                  )}
+                </div>
+              )
             ) : (
               <>
 

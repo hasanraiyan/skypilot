@@ -8,8 +8,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow,
-    ShowWindow, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed,
+    SetForegroundWindow, ShowWindow, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOW,
 };
 
 #[derive(Debug, Clone, Serialize)]
@@ -24,6 +24,7 @@ pub struct WindowInfo {
     pub width: i32,
     pub height: i32,
     pub is_minimized: bool,
+    pub is_maximized: bool,
     pub is_active: bool,
 }
 
@@ -53,6 +54,7 @@ fn window_info_from_hwnd(hwnd: HWND, active_hwnd: HWND) -> Option<WindowInfo> {
         let width = rect.right - rect.left;
         let height = rect.bottom - rect.top;
         let is_minimized = IsIconic(hwnd).as_bool();
+        let is_maximized = IsZoomed(hwnd).as_bool();
         if !is_minimized && (width < 40 || height < 40) {
             return None;
         }
@@ -71,6 +73,7 @@ fn window_info_from_hwnd(hwnd: HWND, active_hwnd: HWND) -> Option<WindowInfo> {
             width,
             height,
             is_minimized,
+            is_maximized,
             is_active: hwnd == active_hwnd,
         })
     }
@@ -190,7 +193,14 @@ pub fn set_window_state(hwnd_val: isize, action: &str) -> Result<(), String> {
         let cmd = match action {
             "minimize" => SW_MINIMIZE,
             "maximize" => SW_MAXIMIZE,
-            "restore" => SW_RESTORE,
+            "restore" => {
+                // Never shrink an already-maximized window when asked to restore a hidden one.
+                if IsZoomed(hwnd).as_bool() {
+                    SW_MAXIMIZE
+                } else {
+                    SW_RESTORE
+                }
+            }
             _ => return Err(format!("Unknown window action: {action}")),
         };
         let _ = ShowWindow(hwnd, cmd);
