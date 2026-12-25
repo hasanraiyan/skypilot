@@ -55,6 +55,7 @@ export default function App() {
   const [sessionEvents, setSessionEvents] = useState<
     Array<{ seq: number; tsMs: number; kind: string; data: Record<string, any> }>
   >([]);
+  const [previewFrame, setPreviewFrame] = useState<{ label: string; src: string } | null>(null);
   const [mics, setMics] = useState<string[]>([]);
   const [speakers, setSpeakers] = useState<string[]>([]);
   const [selectedMic, setSelectedMic] = useState<string>(
@@ -365,6 +366,7 @@ export default function App() {
                       onClick={() => {
                         setSelectedSessionId(null);
                         setSessionEvents([]);
+                        setPreviewFrame(null);
                       }}
                     >
                       ← Back
@@ -381,12 +383,26 @@ export default function App() {
                       ↻
                     </button>
                   </div>
+                  {previewFrame && (
+                    <div className="wf-preview-box" onClick={() => setPreviewFrame(null)} title="Click to close">
+                      <img src={previewFrame.src} alt={previewFrame.label} />
+                      <span>{previewFrame.label} · click to close</span>
+                    </div>
+                  )}
                   <div className="waterfall-list">
                     {(() => {
                       const feedbackByStep = new Map<number, Record<string, any>>();
+                      const inFrameByStep = new Map<number, string>();
+                      const clickFrameByStep = new Map<number, string>();
                       for (const ev of sessionEvents) {
                         if (ev.kind === "cu.feedback" && typeof ev.data?.step === "number") {
                           feedbackByStep.set(ev.data.step, ev.data);
+                        } else if (ev.kind === "vision.sent" && typeof ev.data?.imageFile === "string") {
+                          const s = ev.data?.step;
+                          if (typeof s === "number") {
+                            if (ev.data?.source === "computer_agent_in") inFrameByStep.set(s, ev.data.imageFile);
+                            if (ev.data?.source === "computer_agent_mark") clickFrameByStep.set(s, ev.data.imageFile);
+                          }
                         }
                       }
                       const rows = sessionEvents.filter((ev) =>
@@ -437,6 +453,8 @@ export default function App() {
                         const act = (ev.data?.action || {}) as Record<string, any>;
                         const latencyMs = Number(ev.data?.latencyMs || 0);
                         const fb = feedbackByStep.get(step);
+                        const inFrame = inFrameByStep.get(step);
+                        const clickFrame = clickFrameByStep.get(step);
                         const settleMs = Number(fb?.settleMs || 0);
                         const pct = Math.min(100, Math.round((latencyMs / maxMs) * 100));
                         const settlePct = Math.min(100 - pct, Math.round((settleMs / maxMs) * 100));
@@ -480,6 +498,34 @@ export default function App() {
                               </div>
                             )}
                             {act.reason && <div className="wf-reason">{String(act.reason)}</div>}
+                            {(inFrame || clickFrame) && selectedSessionId && (
+                              <div className="wf-fb-row">
+                                {inFrame && (
+                                  <button
+                                    className="wf-frame-btn"
+                                    onClick={() =>
+                                      invoke<string>("get_session_frame_data_url", { id: selectedSessionId, imageFile: inFrame })
+                                        .then((src) => setPreviewFrame({ label: `Step #${step} input`, src }))
+                                        .catch((err) => setError(String(err)))
+                                    }
+                                  >
+                                    Input img
+                                  </button>
+                                )}
+                                {clickFrame && (
+                                  <button
+                                    className="wf-frame-btn"
+                                    onClick={() =>
+                                      invoke<string>("get_session_frame_data_url", { id: selectedSessionId, imageFile: clickFrame })
+                                        .then((src) => setPreviewFrame({ label: `Step #${step} click mark`, src }))
+                                        .catch((err) => setError(String(err)))
+                                    }
+                                  >
+                                    Click mark
+                                  </button>
+                                )}
+                              </div>
+                            )}
                           </div>
                         );
                       });

@@ -503,6 +503,7 @@ pub fn run() {
             save_user_context,
             list_sessions,
             get_session_events,
+            get_session_frame_data_url,
             get_video_recording_enabled,
             set_video_recording_enabled,
             open_session_path,
@@ -511,6 +512,28 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running SkyPilot");
+}
+
+#[tauri::command]
+fn get_session_frame_data_url(id: String, image_file: String) -> Result<String, String> {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+    let Some(root) = session_recorder::sessions_root_path() else {
+        return Err("Sessions directory unavailable.".to_string());
+    };
+    if id.contains('/') || id.contains('\\') || id.contains("..") {
+        return Err("Invalid session id.".to_string());
+    }
+    if image_file.contains("..") || !image_file.starts_with("frames/") {
+        return Err("Invalid frame path.".to_string());
+    }
+    let session_dir = std::fs::canonicalize(root.join(&id)).map_err(|e| e.to_string())?;
+    let target = std::fs::canonicalize(session_dir.join(&image_file)).map_err(|e| e.to_string())?;
+    if !target.starts_with(&session_dir) {
+        return Err("Refused to read frame outside session directory.".to_string());
+    }
+    let bytes = std::fs::read(&target).map_err(|e| e.to_string())?;
+    let mime = if image_file.ends_with(".png") { "image/png" } else { "image/jpeg" };
+    Ok(format!("data:{mime};base64,{}", B64.encode(bytes)))
 }
 
 #[tauri::command]

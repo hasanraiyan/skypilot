@@ -1111,3 +1111,36 @@ body,
   color: #4b5563;
   line-height: 1.3;
 }
+
+.wf-frame-btn {
+  border: 1px solid rgba(37, 99, 235, 0.22);
+  background: rgba(37, 99, 235, 0.08);
+  color: #1d4ed8;
+  font-size: 10px;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  cursor: pointer;
+}
+.wf-frame-btn:hover {
+  background: rgba(37, 99, 235, 0.16);
+}
+
+.wf-preview-box {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px;
+  border-radius: 12px;
+  background: #0f172a;
+  color: #cbd5e1;
+  font-size: 10px;
+  text-align: center;
+  cursor: pointer;
+}
+.wf-preview-box img {
+  width: 100%;
+  max-height: 210px;
+  object-fit: contain;
+  border-radius: 8px;
+}
