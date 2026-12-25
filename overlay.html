@@ -261,13 +261,21 @@
       let cursorRaf = null;
       let cursorHideTimer = null;
       let lastTrailTime = 0;
+      let aiActive = false;
 
       function animateCursorTo(nx, ny, onArrive) {
         targetX = (Math.max(0, Math.min(1000, nx)) / 1000) * window.innerWidth;
         targetY = (Math.max(0, Math.min(1000, ny)) / 1000) * window.innerHeight;
         aiCursor.classList.add("visible");
-        if (cursorHideTimer) clearTimeout(cursorHideTimer);
-        cursorHideTimer = setTimeout(() => aiCursor.classList.remove("visible"), 2200);
+        if (cursorHideTimer) {
+          clearTimeout(cursorHideTimer);
+          cursorHideTimer = null;
+        }
+        // Only auto-hide after standalone FX clicks; while AI controls the PC,
+        // keep the glowing AI pointer visible continuously so the screen is NEVER cursorless!
+        if (!aiActive) {
+          cursorHideTimer = setTimeout(() => aiCursor.classList.remove("visible"), 2200);
+        }
         if (cursorRaf) cancelAnimationFrame(cursorRaf);
 
         const step = (ts) => {
@@ -559,8 +567,18 @@
       listen("skypilot://fx", (ev) => {
         const p = ev.payload || {};
         if (p.type === "active") {
-          glow.classList.toggle("active", Boolean(p.on));
-          if (!p.on) aiCursor.classList.remove("visible");
+          aiActive = Boolean(p.on);
+          glow.classList.toggle("active", aiActive);
+          if (cursorHideTimer) {
+            clearTimeout(cursorHideTimer);
+            cursorHideTimer = null;
+          }
+          if (aiActive) {
+            aiCursor.style.transform = `translate3d(${curX - 4}px, ${curY - 3}px, 0) rotate(${curAngle.toFixed(1)}deg)`;
+            aiCursor.classList.add("visible");
+          } else {
+            aiCursor.classList.remove("visible");
+          }
         } else if (p.type === "click") {
           const cx = p.x ?? 500;
           const cy = p.y ?? 500;
