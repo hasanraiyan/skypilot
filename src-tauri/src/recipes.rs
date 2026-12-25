@@ -174,6 +174,92 @@ pub fn resolve_shortcut_for_goal(goal: &str) -> Option<(String, PathBuf)> {
     None
 }
 
+/// Pure zero-GUI OS fast-path commands resolved with 0 LLM calls in <50ms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FastOsAction {
+    MediaKey { key: &'static str, steps: u32 },
+    OpenFolder { name: &'static str, path: PathBuf },
+    NavigateUrl { url: String },
+}
+
+/// Resolves simple single-intent voice/text goals to instant OS/browser actions (0 LLM calls).
+pub fn resolve_fast_os_action(goal: &str) -> Option<FastOsAction> {
+    let g = goal.trim().to_lowercase();
+    // Never hijack multi-step instructions.
+    if g.contains(" and ") || g.contains(" then ") || g.contains("search") {
+        return None;
+    }
+
+    // 1. Instant media / volume controls
+    let media = match g.as_str() {
+        "mute" | "mute volume" | "mute audio" | "unmute" | "unmute volume" | "toggle mute" => {
+            Some(("mute", 1))
+        }
+        "volume up" | "increase volume" | "turn up volume" | "louder" => Some(("volup", 5)),
+        "volume down" | "decrease volume" | "turn down volume" | "quieter" => Some(("voldown", 5)),
+        "pause" | "pause video" | "pause music" | "resume" | "resume video" | "play/pause"
+        | "toggle play" => Some(("playpause", 1)),
+        "next track" | "next song" | "skip song" | "skip track" => Some(("media_next", 1)),
+        "previous track" | "previous song" | "prev song" => Some(("media_prev", 1)),
+        _ => None,
+    };
+    if let Some((key, steps)) = media {
+        return Some(FastOsAction::MediaKey { key, steps });
+    }
+
+    // 2. Instant allowlisted user folder opens
+    if let Some(rest) = g
+        .strip_prefix("open ")
+        .or_else(|| g.strip_prefix("show "))
+        .map(|s| s.trim().trim_end_matches(" folder").trim_start_matches("my ").trim_start_matches("the "))
+    {
+        if let Some(folder) = match rest {
+            "downloads" => Some(("downloads", "Downloads")),
+            "documents" => Some(("documents", "Documents")),
+            "pictures" => Some(("pictures", "Pictures")),
+            "desktop" => Some(("desktop", "Desktop")),
+            _ => None,
+        } {
+            if let Some(profile) = std::env::var_os("USERPROFILE") {
+                let p = PathBuf::from(profile).join(folder.1);
+                if p.exists() {
+                    return Some(FastOsAction::OpenFolder {
+                        name: folder.0,
+                        path: p,
+                    });
+                }
+            }
+        }
+    }
+
+    // 3. Instant single-URL navigation ("go to youtube.com", "open github.com")
+    if let Some(raw) = g
+        .strip_prefix("go to ")
+        .or_else(|| g.strip_prefix("navigate to "))
+        .or_else(|| g.strip_prefix("open "))
+    {
+        let target = raw.trim().trim_end_matches('.');
+        if !target.contains(' ')
+            && (target.starts_with("http://")
+                || target.starts_with("https://")
+                || (target.contains('.') && target.len() >= 4 && !target.ends_with(".lnk")))
+        {
+            let url = if target.starts_with("http://") || target.starts_with("https://") {
+                target.to_string()
+            } else {
+                format!("https://{target}")
+            };
+            if crate::policy::classify_tool("open_url", &serde_json::json!({ "url": url }))
+                != crate::policy::ActionRisk::Blocked
+            {
+                return Some(FastOsAction::NavigateUrl { url });
+            }
+        }
+    }
+
+    None
+}
+
 /// Launches a `.lnk` shortcut natively via `explorer.exe` (preserves `--profile-directory=...` args,
 /// zero console flash, zero shell injection).
 pub fn launch_shortcut(path: &Path) -> Result<(), String> {
@@ -209,5 +295,25 @@ mod tests {
         // Generic "Open Chrome" must NOT blindly match a profile-specific shortcut.
         assert!(match_score(&tokens_generic, "Raiyan - Chrome").is_none());
         assert!(match_score(&tokens_generic, "Chrome").is_some());
+    }
+
+    #[test]
+    fn resolves_zero_llm_fast_os_actions() {
+        assert_eq!(
+            resolve_fast_os_action("Volume up"),
+            Some(FastOsAction::MediaKey { key: "volup", steps: 5 })
+        );
+        assert_eq!(
+            resolve_fast_os_action("Mute"),
+            Some(FastOsAction::MediaKey { key: "mute", steps: 1 })
+        );
+        assert_eq!(
+            resolve_fast_os_action("go to youtube.com"),
+            Some(FastOsAction::NavigateUrl { url: "https://youtube.com".to_string() })
+        );
+        // Must reject multi-step goals.
+        assert!(resolve_fast_os_action("open youtube.com and search music").is_none());
+        // Must respect safety blocklist.
+        assert!(resolve_fast_os_action("open pornhub.com").is_none());
     }
 }

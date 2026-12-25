@@ -495,6 +495,64 @@ pub async fn run_computer_task(
         return res;
     }
 
+    let task_start = Instant::now();
+
+    // Fast-path OS/browser actions: execute volume/media, allowlisted folders, and direct URLs in <50ms with 0 LLM calls!
+    if let Some(fast) = recipes::resolve_fast_os_action(goal) {
+        match fast {
+            recipes::FastOsAction::MediaKey { key, steps } => {
+                if let Some(vk) = input::vk_from_name(key) {
+                    for _ in 0..steps {
+                        let _ = input::press_vk(shared, vk);
+                        tokio::time::sleep(Duration::from_millis(35)).await;
+                    }
+                    let summary = format!("Executed '{key}' x{steps} instantly (0 LLM calls).");
+                    let dur_ms = task_start.elapsed().as_millis() as u64;
+                    shared.log("ok", format!("Fast-path: {summary}"));
+                    recorder.record_event("cu.fast_path", json!({ "goal": goal, "action": "media_key", "key": key, "steps": steps, "durationMs": dur_ms }));
+                    recorder.record_event("cu.done", json!({ "steps": 0, "fastPath": true, "durationMs": dur_ms, "summary": summary }));
+                    let res = json!({ "ok": true, "fastPath": true, "steps": 0, "durationMs": dur_ms, "summary": summary });
+                    set_prog("done", 0, summary, Some(res.clone()));
+                    return res;
+                }
+            }
+            recipes::FastOsAction::OpenFolder { name, path } => {
+                if std::process::Command::new("explorer.exe").arg(&path).spawn().is_ok() {
+                    let summary = format!("Opened '{name}' folder instantly (0 LLM calls).");
+                    let dur_ms = task_start.elapsed().as_millis() as u64;
+                    shared.log("ok", format!("Fast-path: {summary}"));
+                    recorder.record_event("cu.fast_path", json!({ "goal": goal, "action": "open_folder", "name": name, "durationMs": dur_ms }));
+                    recorder.record_event("cu.done", json!({ "steps": 0, "fastPath": true, "durationMs": dur_ms, "summary": summary }));
+                    let res = json!({ "ok": true, "fastPath": true, "steps": 0, "durationMs": dur_ms, "summary": summary });
+                    set_prog("done", 0, summary, Some(res.clone()));
+                    return res;
+                }
+            }
+            recipes::FastOsAction::NavigateUrl { url } => {
+                let nav_ok = if !browser_bridge::connected_profiles().is_empty() {
+                    browser_bridge::send_command(None, "navigate", json!({ "url": url, "new_tab": false }))
+                        .await
+                        .is_ok()
+                } else {
+                    std::process::Command::new("rundll32")
+                        .args(["url.dll,FileProtocolHandler", &url])
+                        .spawn()
+                        .is_ok()
+                };
+                if nav_ok {
+                    let summary = format!("Navigated to '{url}' directly (0 LLM calls).");
+                    let dur_ms = task_start.elapsed().as_millis() as u64;
+                    shared.log("ok", format!("Fast-path: {summary}"));
+                    recorder.record_event("cu.fast_path", json!({ "goal": goal, "action": "navigate", "url": url, "durationMs": dur_ms }));
+                    recorder.record_event("cu.done", json!({ "steps": 0, "fastPath": true, "durationMs": dur_ms, "summary": summary }));
+                    let res = json!({ "ok": true, "fastPath": true, "steps": 0, "durationMs": dur_ms, "summary": summary });
+                    set_prog("done", 0, summary, Some(res.clone()));
+                    return res;
+                }
+            }
+        }
+    }
+
     // Fast-path recipe cache: launch exact desktop `.lnk` shortcuts directly (0 LLM calls, preserves browser profile args!).
     if let Some((shortcut_label, lnk_path)) = recipes::resolve_shortcut_for_goal(goal) {
         let before_hwnds: Vec<isize> = windows_api::list_windows().into_iter().map(|w| w.hwnd).collect();
@@ -753,9 +811,10 @@ pub async fn run_computer_task(
                         }
                     }
                 }
-                shared.log("ok", format!("ComputerAgent done ({step} steps): {summary}"));
-                recorder.record_event("cu.done", json!({ "steps": step, "summary": summary }));
-                let res = json!({ "ok": true, "summary": summary, "steps": step });
+                let dur_ms = task_start.elapsed().as_millis() as u64;
+                shared.log("ok", format!("ComputerAgent done ({step} steps, {dur_ms}ms): {summary}"));
+                recorder.record_event("cu.done", json!({ "steps": step, "durationMs": dur_ms, "model": used_model, "summary": summary }));
+                let res = json!({ "ok": true, "summary": summary, "steps": step, "durationMs": dur_ms });
                 set_prog("done", step, summary, Some(res.clone()));
                 return res;
             }

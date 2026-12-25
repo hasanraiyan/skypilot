@@ -158,12 +158,24 @@ pub async fn send_command(
     cmd: &str,
     mut params: Value,
 ) -> Result<Value, String> {
-    // Enforce URL safety policy before navigating any real browser tab!
+    // Enforce URL safety policy & auto-prefix https:// before navigating any real browser tab!
     if cmd == "navigate" {
-        let url = params.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
-        let args = json!({ "url": url });
+        let raw_url = params.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
+        let normalized = if !raw_url.is_empty()
+            && !raw_url.starts_with("http://")
+            && !raw_url.starts_with("https://")
+            && raw_url.contains('.')
+        {
+            format!("https://{raw_url}")
+        } else {
+            raw_url.to_string()
+        };
+        let args = json!({ "url": normalized });
         if policy::classify_tool("open_url", &args) == policy::ActionRisk::Blocked {
-            return Err(format!("Blocked by SkyPilot policy: cannot navigate to '{url}'."));
+            return Err(format!("Blocked by SkyPilot policy: cannot navigate to '{normalized}'."));
+        }
+        if let Some(obj) = params.as_object_mut() {
+            obj.insert("url".to_string(), json!(normalized));
         }
     }
 
