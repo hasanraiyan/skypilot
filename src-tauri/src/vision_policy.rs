@@ -6,17 +6,22 @@ pub const THUMB_LEN: usize = THUMB_W * THUMB_H;
 
 /// Backoff curve during an active task after a tool action runs.
 /// Fast right after an action (to see the immediate UI result), then slows down.
+#[allow(dead_code)]
 const SETTLE_DELAY: Duration = Duration::from_millis(380);
+#[allow(dead_code)]
 const BACKOFF_STEPS: &[Duration] = &[
     Duration::from_millis(1000),
     Duration::from_millis(2000),
     Duration::from_millis(3000),
 ];
 /// Hard safety cap: if no prompt/speech/tool happened for this long, drop back to 0 FPS.
+#[allow(dead_code)]
 const TASK_HARD_TIMEOUT: Duration = Duration::from_secs(20);
 /// Perceptual grayscale diff threshold (0..=255 scale) ignoring clock ticks / cursor blinks.
+#[allow(dead_code)]
 const PERCEPTUAL_DIFF_THRESHOLD: f32 = 3.5;
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VisionState {
     /// 0 FPS: session is waiting quietly. Nothing transmitted automatically.
@@ -27,6 +32,7 @@ pub enum VisionState {
     ActionSettling,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SendReason {
     TaskStartSnapshot,
@@ -46,6 +52,7 @@ pub fn thumbnail_diff(a: &[u8; THUMB_LEN], b: &[u8; THUMB_LEN]) -> f32 {
 
 /// Provider-neutral Adaptive Vision Controller.
 /// Replaces dumb continuous 1 FPS streaming with task-scoped, diff-gated, backoff-paced vision.
+#[allow(dead_code)]
 pub struct AdaptiveVisionController {
     state: VisionState,
     last_activity: Instant,
@@ -56,6 +63,7 @@ pub struct AdaptiveVisionController {
     frames_sent_in_task: u32,
 }
 
+#[allow(dead_code)]
 impl AdaptiveVisionController {
     pub fn new() -> Self {
         Self {

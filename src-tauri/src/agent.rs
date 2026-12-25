@@ -13,7 +13,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
-use vision_policy::AdaptiveVisionController;
 
 const IDLE_TIMEOUT_SECS: u64 = 90;
 const MAX_RECONNECTS: u32 = 3;
@@ -761,6 +760,44 @@ fn execute_tool(
     }
 }
 
+fn capture_masked_screenshot_part(
+    live_stream: &Option<Arc<capture::LiveScreenStream>>,
+    recorder: &session_recorder::SessionRecorder,
+    tag: &str,
+    source: &str,
+) -> Option<(Value, u64, [u8; vision_policy::THUMB_LEN])> {
+    let stream = live_stream.as_ref()?;
+    let frame = stream
+        .capture_fresh(Duration::from_millis(650))
+        .or_else(|| stream.latest());
+    stream.set_armed(false);
+    let frame = frame?;
+    let (sw, sh) = input::primary_screen_size();
+    let safe_b64 = privacy::prepare_jpeg_for_upload(&frame.jpeg_b64, sw, sh)?;
+    recorder.record_frame(
+        tag,
+        "image/jpeg",
+        &safe_b64,
+        json!({
+            "source": source,
+            "frameSeq": frame.seq,
+            "width": frame.width,
+            "height": frame.height,
+            "encodeMs": frame.encode_ms,
+        }),
+    );
+    Some((
+        json!({
+            "inlineData": {
+                "mimeType": "image/jpeg",
+                "data": safe_b64
+            }
+        }),
+        frame.seq,
+        frame.thumb,
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_persistent_loop(
     manager: Arc<LiveSessionManager>,
@@ -900,13 +937,11 @@ async fn run_persistent_loop(
     let active_bg_tasks = Arc::clone(&manager.active_bg_tasks);
     let (task_done_tx, mut task_done_rx) = mpsc::unbounded_channel::<(String, Value)>();
 
-    let mut vision = AdaptiveVisionController::new();
     let mut tool_state = SessionToolState::new();
     let mut last_sent_frame_seq: u64 = 0;
     let mut last_sent_thumb: Option<[u8; vision_policy::THUMB_LEN]> = None;
     let mut setup_ready = false;
     let mut logged_first_mic = false;
-    let mut logged_first_frame = false;
     let mut turn_transcript = String::new();
     let mut input_transcript = String::new();
     let mut last_spoken: Option<(String, Instant)> = None;
@@ -915,7 +950,6 @@ async fn run_persistent_loop(
     let mut user_hearing = false;
     let mut last_activity = Instant::now();
     let mut idle_tick = tokio::time::interval(Duration::from_secs(5));
-    let mut vision_tick = tokio::time::interval(Duration::from_millis(200));
     let mut outcome = LoopOutcome::CleanExit;
 
     loop {
@@ -966,26 +1000,15 @@ async fn run_persistent_loop(
                 );
                 let mut parts = vec![json!({ "text": note })];
                 if live_screen {
-                    if let Some(ref stream) = live_stream {
-                        if let Some(frame) = stream.capture_fresh(Duration::from_millis(650)).or_else(|| stream.latest()) {
-                            let (sw, sh) = input::primary_screen_size();
-                            if let Some(safe_b64) = privacy::prepare_jpeg_for_upload(&frame.jpeg_b64, sw, sh) {
-                                recorder.record_frame(
-                                    &format!("cu_done_{tid}_to_live"),
-                                    "image/jpeg",
-                                    &safe_b64,
-                                    json!({ "source": "cu_done_snapshot", "taskId": tid, "frameSeq": frame.seq }),
-                                );
-                                parts.push(json!({
-                                    "inlineData": {
-                                        "mimeType": "image/jpeg",
-                                        "data": safe_b64
-                                    }
-                                }));
-                                last_sent_frame_seq = frame.seq;
-                                last_sent_thumb = Some(frame.thumb);
-                            }
-                        }
+                    if let Some((img_part, seq, thumb)) = capture_masked_screenshot_part(
+                        &live_stream,
+                        &recorder,
+                        &format!("cu_done_{tid}_to_live"),
+                        "cu_done_snapshot",
+                    ) {
+                        parts.push(img_part);
+                        last_sent_frame_seq = seq;
+                        last_sent_thumb = Some(thumb);
                     }
                 }
                 recorder.record_event("cu.notify_live", json!({ "taskId": tid, "ok": ok, "active": active_win, "result": res, "withScreenshot": parts.len() > 1 }));
@@ -996,80 +1019,6 @@ async fn run_persistent_loop(
                     }
                 });
                 let _ = write.send(Message::Text(msg.to_string())).await;
-            }
-
-            // Option C Adaptive Vision tick: 0 FPS when Idle/Paused, burst on task/VAD/tool
-            _ = vision_tick.tick() => {
-                let now = Instant::now();
-                let wants = live_screen && setup_ready && shared.status() == SessionStatus::Active && vision.wants_capture(now);
-                if let Some(ref stream) = live_stream {
-                    stream.set_armed(live_screen && shared.status() == SessionStatus::Active && vision.is_armed() && !speaking);
-                    if wants && !speaking {
-                        stream.request_immediate();
-                        if let Some(frame) = stream.latest() {
-                            let same_visual = last_sent_thumb
-                                .as_ref()
-                                .map(|prev| vision_policy::thumbnail_diff(prev, &frame.thumb) < 0.5)
-                                .unwrap_or(false);
-                            if frame.seq > last_sent_frame_seq && !same_visual {
-                                if let Some(reason) = vision.should_send(now, speaking, &frame.thumb) {
-                                    last_sent_frame_seq = frame.seq;
-                                    last_sent_thumb = Some(frame.thumb);
-                                    shared.set_last_capture_ms(frame.encode_ms);
-                                    if !logged_first_frame {
-                                        logged_first_frame = true;
-                                        shared.log(
-                                            "ok",
-                                            format!(
-                                                "Adaptive JPEG vision ready ({}×{}, {:.1} KB, {:.1} ms enc, {:?})",
-                                                frame.width,
-                                                frame.height,
-                                                frame.jpeg_bytes as f64 / 1024.0,
-                                                frame.encode_ms,
-                                                reason
-                                            ),
-                                        );
-                                    }
-                                    let (sw, sh) = input::primary_screen_size();
-                                    let safe_b64 = if let Some(pw) = privacy::focused_password_rect() {
-                                        shared.log("info", "Privacy mask redacted focused password field");
-                                        match privacy::mask_regions_jpeg_b64_checked(&frame.jpeg_b64, sw, sh, &[pw]) {
-                                            Some(m) => m,
-                                            None => {
-                                                shared.log("warn", "Frame dropped — password masking failed");
-                                                continue;
-                                            }
-                                        }
-                                    } else {
-                                        frame.jpeg_b64.clone()
-                                    };
-                                    let frame_msg = json!({
-                                        "realtimeInput": {
-                                            "mediaChunks": [{
-                                                "mimeType": "image/jpeg",
-                                                "data": safe_b64
-                                            }]
-                                        }
-                                    });
-                                    recorder.record_frame(
-                                        &format!("adaptive_{reason:?}"),
-                                        "image/jpeg",
-                                        &safe_b64,
-                                        json!({
-                                            "source": "adaptive_vision",
-                                            "reason": format!("{reason:?}"),
-                                            "width": frame.width,
-                                            "height": frame.height,
-                                            "encodeMs": frame.encode_ms,
-                                            "frameSeq": frame.seq,
-                                        }),
-                                    );
-                                    let _ = write.send(Message::Text(frame_msg.to_string())).await;
-                                }
-                            }
-                        }
-                    }
-                }
             }
 
             Some(vad_ev) = vad_rx.recv() => {
@@ -1091,15 +1040,26 @@ async fn run_persistent_loop(
                             user_turn_since_reply = true;
                             suppressing_repeat = false;
                             // Explicitly flush server audio buffer so Gemini ends the turn cleanly!
-                            let end_msg = json!({ "realtimeInput": { "audioStreamEnd": true } });
-                            let _ = write.send(Message::Text(end_msg.to_string())).await;
-                            if live_screen {
-                                vision.on_task_trigger(Instant::now());
-                                if let Some(ref stream) = live_stream {
-                                    stream.set_armed(true);
-                                    stream.request_immediate();
+                            // Attach a single on-demand screenshot only when no computer-use task is active.
+                            if live_screen && active_bg_tasks.load(Ordering::SeqCst) == 0 {
+                                if let Some((img_part, seq, thumb)) = capture_masked_screenshot_part(
+                                    &live_stream,
+                                    &recorder,
+                                    "user_voice_snapshot",
+                                    "user_voice",
+                                ) {
+                                    let frame_msg = json!({
+                                        "realtimeInput": {
+                                            "mediaChunks": [img_part["inlineData"].clone()]
+                                        }
+                                    });
+                                    let _ = write.send(Message::Text(frame_msg.to_string())).await;
+                                    last_sent_frame_seq = seq;
+                                    last_sent_thumb = Some(thumb);
                                 }
                             }
+                            let end_msg = json!({ "realtimeInput": { "audioStreamEnd": true } });
+                            let _ = write.send(Message::Text(end_msg.to_string())).await;
                         }
                     }
                 }
@@ -1135,17 +1095,23 @@ async fn run_persistent_loop(
                             user_turn_since_reply = true;
                             suppressing_repeat = false;
                             tool_state.loop_guard.reset();
-                            // Arm 1 fresh JPEG snapshot immediately on text command!
+                            // Attach 1 fresh JPEG snapshot atomically inside the user's message (no background streaming!).
+                            let mut parts = vec![json!({ "text": text })];
                             if live_screen {
-                                vision.on_task_trigger(Instant::now());
-                                if let Some(ref stream) = live_stream {
-                                    stream.set_armed(true);
-                                    stream.request_immediate();
+                                if let Some((img_part, seq, thumb)) = capture_masked_screenshot_part(
+                                    &live_stream,
+                                    &recorder,
+                                    "user_text_snapshot",
+                                    "user_text",
+                                ) {
+                                    parts.push(img_part);
+                                    last_sent_frame_seq = seq;
+                                    last_sent_thumb = Some(thumb);
                                 }
                             }
                             let msg = json!({
                                 "clientContent": {
-                                    "turns": [{ "role": "user", "parts": [{ "text": text }] }],
+                                    "turns": [{ "role": "user", "parts": parts }],
                                     "turnComplete": true
                                 }
                             });
@@ -1239,20 +1205,26 @@ async fn run_persistent_loop(
                         start_ms: hs_start_ms,
                         duration_ms: hs_timer.elapsed().as_secs_f64() * 1000.0,
                         status: "ok".to_string(),
-                        detail: format!("model={model_id} (adaptive JPEG vision, 0 FPS idle)"),
+                        detail: format!("model={model_id} (event-driven JPEG vision, 0 background frames)"),
                     });
-                    shared.log("ok", format!("Persistent Gemini Live ready ({model_id}, adaptive vision ON)"));
+                    shared.log("ok", format!("Persistent Gemini Live ready ({model_id}, on-demand vision ON)"));
                     for queued in pending_prompts.drain(..) {
+                        let mut parts = vec![json!({ "text": queued })];
                         if live_screen {
-                            vision.on_task_trigger(Instant::now());
-                            if let Some(ref stream) = live_stream {
-                                stream.set_armed(true);
-                                stream.request_immediate();
+                            if let Some((img_part, seq, thumb)) = capture_masked_screenshot_part(
+                                &live_stream,
+                                &recorder,
+                                "user_text_snapshot",
+                                "user_text",
+                            ) {
+                                parts.push(img_part);
+                                last_sent_frame_seq = seq;
+                                last_sent_thumb = Some(thumb);
                             }
                         }
                         let msg = json!({
                             "clientContent": {
-                                "turns": [{ "role": "user", "parts": [{ "text": queued }] }],
+                                "turns": [{ "role": "user", "parts": parts }],
                                 "turnComplete": true
                             }
                         });
@@ -1306,9 +1278,6 @@ async fn run_persistent_loop(
                             let (sw, sh) = input::primary_screen_size();
                             let marker = extract_action_marker(&name, &args, sw, sh);
                             let pre_seq = live_stream.as_ref().map(|s| s.current_seq()).unwrap_or(0);
-                            if name == "capture_screen" && live_screen {
-                                vision.on_task_trigger(Instant::now());
-                            }
                             if let Some(loop_warn) = tool_state.loop_guard.check_and_record(&name, &args) {
                                 shared.log("warn", loop_warn.clone());
                                 recorder.record_event(
@@ -1647,7 +1616,6 @@ async fn run_persistent_loop(
                                                 json!({ "source": "post_tool_part", "tool": name, "settleMs": wait_ms, "prevSeq": pre_seq }),
                                             );
                                         }
-                                        vision.on_tool_finished(Instant::now());
                                     }
                                 }
                             }
@@ -1757,11 +1725,6 @@ async fn run_persistent_loop(
                         recorder.record_event("ai.barge_in", json!({}));
                     }
                     if sc.get("turnComplete").and_then(|v| v.as_bool()).unwrap_or(false) {
-                        // Drop vision straight back to 0 FPS on turn completion!
-                        vision.on_turn_complete();
-                        if let Some(ref stream) = live_stream {
-                            stream.set_armed(false);
-                        }
                         if !input_transcript.trim().is_empty() {
                             let heard = input_transcript.trim().to_string();
                             shared.log("info", format!("Heard: {heard}"));
