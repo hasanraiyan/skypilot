@@ -102,9 +102,15 @@ enum LoopOutcome {
 /// with continuous 16 kHz mic input (+ local VAD), 24 kHz speaker output,
 /// task-scoped Adaptive Vision (JPEG + perceptual diff, 0 FPS at rest),
 /// barge-in, auto-reconnect on transient drops, and clean emergency shutdown.
+type BgTaskMap = HashMap<String, (Arc<AtomicBool>, Arc<Mutex<computer_agent::TaskProgress>>)>;
+
 pub struct LiveSessionManager {
     tx: Mutex<Option<mpsc::UnboundedSender<LiveCmd>>>,
     resumption_handle: Mutex<Option<String>>,
+    /// Fix #7: task registry lives on LiveSessionManager so tasks survive WebSocket reconnects.
+    bg_tasks: Arc<Mutex<BgTaskMap>>,
+    next_task_id: Arc<AtomicUsize>,
+    active_bg_tasks: Arc<AtomicUsize>,
 }
 
 impl LiveSessionManager {
@@ -112,6 +118,9 @@ impl LiveSessionManager {
         Arc::new(Self {
             tx: Mutex::new(None),
             resumption_handle: Mutex::new(None),
+            bg_tasks: Arc::new(Mutex::new(HashMap::new())),
+            next_task_id: Arc::new(AtomicUsize::new(1)),
+            active_bg_tasks: Arc::new(AtomicUsize::new(0)),
         })
     }
 
@@ -120,6 +129,11 @@ impl LiveSessionManager {
     }
 
     pub fn stop(&self) {
+        if let Ok(tasks) = self.bg_tasks.lock() {
+            for (cancel, _) in tasks.values() {
+                cancel.store(true, Ordering::SeqCst);
+            }
+        }
         if let Ok(mut guard) = self.tx.lock() {
             if let Some(tx) = guard.take() {
                 let _ = tx.send(LiveCmd::Stop);
@@ -881,11 +895,9 @@ async fn run_persistent_loop(
         }),
     );
 
-    // Async background ComputerAgent task registry (keeps 4 dots, mic & Stop button 100% responsive!)
-    let mut bg_tasks: HashMap<String, (Arc<AtomicBool>, Arc<Mutex<computer_agent::TaskProgress>>)> =
-        HashMap::new();
-    let mut next_task_id: u64 = 1;
-    let active_bg_tasks = Arc::new(AtomicUsize::new(0));
+    // Async background ComputerAgent task registry owned by LiveSessionManager (survives reconnects!)
+    let bg_tasks = Arc::clone(&manager.bg_tasks);
+    let active_bg_tasks = Arc::clone(&manager.active_bg_tasks);
     let (task_done_tx, mut task_done_rx) = mpsc::unbounded_channel::<(String, Value)>();
 
     let mut vision = AdaptiveVisionController::new();
@@ -911,8 +923,10 @@ async fn run_persistent_loop(
             if let Some(ref p) = player {
                 p.clear();
             }
-            for (cancel, _) in bg_tasks.values() {
-                cancel.store(true, Ordering::SeqCst);
+            if let Ok(tasks) = bg_tasks.lock() {
+                for (cancel, _) in tasks.values() {
+                    cancel.store(true, Ordering::SeqCst);
+                }
             }
             shared.log("stop", "Persistent live session stopped by user");
             break;
@@ -1328,9 +1342,13 @@ async fn run_persistent_loop(
                                 } else if active_bg_tasks.load(Ordering::SeqCst) > 0 {
                                 // Enforce strictly ONE active computer-use task at a time!
                                     let active_id = bg_tasks
-                                        .iter()
-                                        .find(|(_, (_, p))| p.lock().map(|g| g.status == "running").unwrap_or(false))
-                                        .map(|(k, _)| k.clone())
+                                        .lock()
+                                        .ok()
+                                        .and_then(|map| {
+                                            map.iter()
+                                                .find(|(_, (_, p))| p.lock().map(|g| g.status == "running").unwrap_or(false))
+                                                .map(|(k, _)| k.clone())
+                                        })
                                         .unwrap_or_else(|| "unknown".to_string());
                                     shared.log("warn", format!("Rejected concurrent run_computer_task — {active_id} is still running"));
                                     (
@@ -1348,8 +1366,7 @@ async fn run_persistent_loop(
                                     .and_then(|v| v.as_u64())
                                     .map(|n| n as usize)
                                     .or(Some(10));
-                                let tid = format!("task_{next_task_id}");
-                                next_task_id += 1;
+                                let tid = format!("task_{}", manager.next_task_id.fetch_add(1, Ordering::SeqCst));
                                 let cancel_flag = Arc::new(AtomicBool::new(false));
                                 let prog = Arc::new(Mutex::new(computer_agent::TaskProgress {
                                     status: "running".to_string(),
@@ -1357,7 +1374,9 @@ async fn run_persistent_loop(
                                     last_action: "starting".to_string(),
                                     result: None,
                                 }));
-                                bg_tasks.insert(tid.clone(), (Arc::clone(&cancel_flag), Arc::clone(&prog)));
+                                if let Ok(mut map) = bg_tasks.lock() {
+                                    map.insert(tid.clone(), (Arc::clone(&cancel_flag), Arc::clone(&prog)));
+                                }
                                 active_bg_tasks.fetch_add(1, Ordering::SeqCst);
                                 shared.set_activity(AgentActivity::Working);
 
@@ -1396,7 +1415,8 @@ async fn run_persistent_loop(
                                 }
                             } else if name == "check_task_status" {
                                 let tid = args.get("taskId").and_then(|v| v.as_str()).unwrap_or("");
-                                if let Some((_, prog)) = bg_tasks.get(tid) {
+                                let entry = bg_tasks.lock().ok().and_then(|map| map.get(tid).map(|(_, p)| Arc::clone(p)));
+                                if let Some(prog) = entry {
                                     let g = prog.lock().unwrap();
                                     (
                                         json!({
@@ -1515,12 +1535,22 @@ async fn run_persistent_loop(
                                 }
                             } else if name == "cancel_task" {
                                 let tid = args.get("taskId").and_then(|v| v.as_str()).unwrap_or("");
-                                if let Some((cancel, _)) = bg_tasks.get(tid) {
+                                let cancel_opt = bg_tasks.lock().ok().and_then(|map| map.get(tid).map(|(c, _)| Arc::clone(c)));
+                                if let Some(cancel) = cancel_opt {
                                     cancel.store(true, Ordering::SeqCst);
                                     (json!({ "ok": true, "taskId": tid, "status": "cancelling" }), None)
                                 } else {
                                     (json!({ "ok": false, "error": format!("Unknown taskId: {tid}") }), None)
                                 }
+                            } else if name == "wait_ms" {
+                                // Fix #9: Async sleep — never block the Tokio runtime thread!
+                                let ms = args
+                                    .get("ms")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(500)
+                                    .clamp(50, 5000);
+                                tokio::time::sleep(Duration::from_millis(ms)).await;
+                                (json!({ "ok": true, "waitedMs": ms }), None)
                             } else {
                                 execute_tool(&shared, live_stream.as_deref(), &mut tool_state, &name, &args)
                             };

@@ -1,6 +1,6 @@
 use crate::{
-    capture, credentials, input, loop_guard, overlay, privacy, session_recorder,
-    state::SharedState, vision_policy, windows_api,
+    capture, credentials, input, loop_guard, overlay, policy, privacy, session_recorder,
+    state::SharedState, uia, vision_policy, windows_api,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -41,6 +41,8 @@ fn system_prompt() -> &'static str {
      - {\"action\":\"hotkey\",\"keys\":[str,...],\"reason\":str}  (e.g. [\"win\",\"down\"], [\"alt\",\"space\"], [\"ctrl\",\"l\"], [\"alt\",\"tab\"]) \
      - {\"action\":\"focus_window\",\"hwnd\":int,\"reason\":str}  (use hwnd from OPEN_WINDOWS to bring an already-open app to front IMMEDIATELY — always prefer this over alt+tab!) \
      - {\"action\":\"set_window_state\",\"hwnd\":int,\"state\":\"minimize\"|\"maximize\"|\"restore\",\"reason\":str} \
+     - {\"action\":\"open_url\",\"url\":str,\"reason\":str}  (opens any safe http/https URL directly in the default browser — much faster than typing in the address bar!) \
+     - {\"action\":\"launch_app\",\"name\":str,\"reason\":str}  (launches allowlisted apps: chrome, msedge, notepad, calc, mspaint, explorer, code, spotify) \
      - {\"action\":\"wait\",\"ms\":int,\"reason\":str} \
      - {\"action\":\"done\",\"summary\":str} \
      - {\"action\":\"fail\",\"summary\":str} \
@@ -122,6 +124,29 @@ fn record_action_feedback(
     (msg, after_seq)
 }
 
+fn compact_uia_text(sw: u32, sh: u32) -> String {
+    let Some(active) = windows_api::get_active_window() else {
+        return String::new();
+    };
+    if active.process_name.eq_ignore_ascii_case("skypilot.exe") || sw == 0 || sh == 0 {
+        return String::new();
+    }
+    let Ok(snap) = uia::inspect_window(active.hwnd, 10, 120) else {
+        return String::new();
+    };
+    snap.elements
+        .into_iter()
+        .filter(|e| e.is_enabled && e.width > 8 && e.height > 8 && !e.name.trim().is_empty())
+        .map(|e| {
+            let cx = (((e.x + e.width / 2) as f64 / sw as f64) * 1000.0).round() as i32;
+            let cy = (((e.y + e.height / 2) as f64 / sh as f64) * 1000.0).round() as i32;
+            let name: String = e.name.trim().chars().take(28).collect();
+            format!("{} \"{}\" @({},{})", e.control_type, name, cx.clamp(0, 1000), cy.clamp(0, 1000))
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
 fn compact_windows_text() -> String {
     windows_api::list_windows()
         .into_iter()
@@ -167,6 +192,7 @@ async fn call_grounder_model(
     model: &str,
     goal: &str,
     windows_info: &str,
+    uia_info: &str,
     history: &[String],
     jpeg_b64: &str,
 ) -> Result<Value, String> {
@@ -185,13 +211,18 @@ async fn call_grounder_model(
     };
     let user_ctx = credentials::read_user_context();
     let active_now = active_window_label();
+    let uia_line = if uia_info.is_empty() {
+        String::new()
+    } else {
+        format!("UI_CONTROLS: {uia_info}\n")
+    };
     let user_text = if user_ctx.is_empty() {
         format!(
-            "GOAL: {goal}\nACTIVE_WINDOW: {active_now}\nOPEN_WINDOWS: {windows_info}\nRECENT_STEPS:\n{hist_text}\nPick the single best next action JSON."
+            "GOAL: {goal}\nACTIVE_WINDOW: {active_now}\nOPEN_WINDOWS: {windows_info}\n{uia_line}RECENT_STEPS:\n{hist_text}\nPick the single best next action JSON."
         )
     } else {
         format!(
-            "USER_PREFERENCES: {user_ctx}\nGOAL: {goal}\nACTIVE_WINDOW: {active_now}\nOPEN_WINDOWS: {windows_info}\nRECENT_STEPS:\n{hist_text}\nPick the single best next action JSON."
+            "USER_PREFERENCES: {user_ctx}\nGOAL: {goal}\nACTIVE_WINDOW: {active_now}\nOPEN_WINDOWS: {windows_info}\n{uia_line}RECENT_STEPS:\n{hist_text}\nPick the single best next action JSON."
         )
     };
     let mut gen_cfg = json!({
@@ -352,6 +383,7 @@ pub async fn run_computer_task(
             safe_b64.clone()
         };
         let windows_info = compact_windows_text();
+        let uia_info = compact_uia_text(sw, sh);
 
         recorder.record_frame(
             &format!("cu_s{step}_in"),
@@ -389,6 +421,7 @@ pub async fn run_computer_task(
                 model,
                 goal,
                 &windows_info,
+                &uia_info,
                 &history,
                 &model_b64,
             )
@@ -679,6 +712,66 @@ pub async fn run_computer_task(
                     Err(e) => {
                         shared.log("warn", format!("CU[{step}] set_window_state({hwnd}, {st}) failed: {e}"));
                         history.push(format!("step {step}: set_window_state failed ({e})"));
+                    }
+                }
+            }
+            "open_url" => {
+                if is_cancelled() {
+                    let res = json!({ "ok": false, "error": "Cancelled.", "steps": step - 1 });
+                    set_prog("cancelled", step - 1, "cancelled".to_string(), Some(res.clone()));
+                    return res;
+                }
+                let url = action.get("url").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let args = json!({ "url": url });
+                if policy::classify_tool("open_url", &args) == policy::ActionRisk::Blocked {
+                    let res = json!({
+                        "ok": false,
+                        "blocked": true,
+                        "error": format!("Blocked by SkyPilot policy: cannot open '{url}'."),
+                        "steps": step
+                    });
+                    recorder.record_event("policy.blocked", json!({ "step": step, "action": "open_url", "reason": "blocked_url" }));
+                    set_prog("failed", step, "blocked by policy".to_string(), Some(res.clone()));
+                    return res;
+                }
+                last_click_px = None;
+                match std::process::Command::new("rundll32")
+                    .args(["url.dll,FileProtocolHandler", url])
+                    .spawn()
+                {
+                    Ok(_) => {
+                        let settle_ms = ai_wait_ms.unwrap_or(1400);
+                        tokio::time::sleep(Duration::from_millis(settle_ms)).await;
+                        let (fb, _new_seq) = record_action_feedback(recorder, step, &kind, settle_ms, stream, &pre_thumb, pre_seq);
+                        history.push(format!("step {step}: open_url({url}) — {reason}{fb}"));
+                    }
+                    Err(e) => {
+                        history.push(format!("step {step}: open_url failed ({e})"));
+                    }
+                }
+            }
+            "launch_app" => {
+                if is_cancelled() {
+                    let res = json!({ "ok": false, "error": "Cancelled.", "steps": step - 1 });
+                    set_prog("cancelled", step - 1, "cancelled".to_string(), Some(res.clone()));
+                    return res;
+                }
+                let app_name = action.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let args = json!({ "name": app_name });
+                if policy::classify_tool("launch_app", &args) == policy::ActionRisk::Blocked {
+                    history.push(format!("step {step}: launch_app('{app_name}') blocked — not in allowlist"));
+                    continue;
+                }
+                last_click_px = None;
+                match std::process::Command::new(app_name).spawn() {
+                    Ok(_) => {
+                        let settle_ms = ai_wait_ms.unwrap_or(1500);
+                        tokio::time::sleep(Duration::from_millis(settle_ms)).await;
+                        let (fb, _new_seq) = record_action_feedback(recorder, step, &kind, settle_ms, stream, &pre_thumb, pre_seq);
+                        history.push(format!("step {step}: launch_app({app_name}) — {reason}{fb}"));
+                    }
+                    Err(e) => {
+                        history.push(format!("step {step}: launch_app('{app_name}') failed ({e})"));
                     }
                 }
             }

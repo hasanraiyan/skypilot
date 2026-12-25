@@ -87,8 +87,17 @@ pub fn write_clipboard_text(text: &str) -> Result<(), String> {
     }
 }
 
+pub fn clear_clipboard() {
+    unsafe {
+        if OpenClipboard(None).is_ok() {
+            let _ = EmptyClipboard();
+            let _ = CloseClipboard();
+        }
+    }
+}
+
 /// Inserts text reliably via clipboard + Ctrl+V (avoids Win11 Notepad Unicode key-repeat glitches),
-/// restoring the user's previous text clipboard afterwards.
+/// restoring the user's previous text clipboard afterwards (or clearing it if it was empty).
 pub fn paste_text(state: &SharedState, text: &str) -> Result<usize, String> {
     if !state.is_active() {
         return Err("Cancelled: session is not active.".to_string());
@@ -164,6 +173,8 @@ pub fn paste_text(state: &SharedState, text: &str) -> Result<usize, String> {
     thread::sleep(Duration::from_millis(120));
     if let Some(old) = prev {
         let _ = write_clipboard_text(&old);
+    } else {
+        clear_clipboard();
     }
 
     res?;
