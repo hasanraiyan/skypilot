@@ -41,6 +41,7 @@ fn system_prompt() -> &'static str {
      - {\"action\":\"hotkey\",\"keys\":[str,...],\"reason\":str}  (e.g. [\"win\",\"down\"], [\"alt\",\"space\"], [\"ctrl\",\"l\"], [\"alt\",\"tab\"]) \
      - {\"action\":\"focus_window\",\"hwnd\":int,\"reason\":str}  (use hwnd from OPEN_WINDOWS to bring an already-open app to front IMMEDIATELY — always prefer this over alt+tab!) \
      - {\"action\":\"set_window_state\",\"hwnd\":int,\"state\":\"minimize\"|\"maximize\"|\"restore\",\"reason\":str} \
+     - {\"action\":\"invoke_element\",\"index\":int,\"reason\":str}  (triggers a control from UI_CONTROLS directly via Windows UI Automation with zero coordinate error — prefer this for native buttons/tabs/menu items!) \
      - {\"action\":\"open_url\",\"url\":str,\"reason\":str}  (opens any safe http/https URL directly in the default browser — much faster than typing in the address bar!) \
      - {\"action\":\"launch_app\",\"name\":str,\"reason\":str}  (launches allowlisted apps: chrome, msedge, notepad, calc, mspaint, explorer, code, spotify) \
      - {\"action\":\"wait\",\"ms\":int,\"reason\":str} \
@@ -124,27 +125,50 @@ fn record_action_feedback(
     (msg, after_seq)
 }
 
-fn compact_uia_text(sw: u32, sh: u32) -> String {
+struct UiaTarget {
+    hwnd: isize,
+    control_type: String,
+    name: String,
+    cx_px: i32,
+    cy_px: i32,
+    cx_norm: i64,
+    cy_norm: i64,
+}
+
+fn compact_uia_info(sw: u32, sh: u32) -> (String, Vec<UiaTarget>) {
     let Some(active) = windows_api::get_active_window() else {
-        return String::new();
+        return (String::new(), Vec::new());
     };
     if active.process_name.eq_ignore_ascii_case("skypilot.exe") || sw == 0 || sh == 0 {
-        return String::new();
+        return (String::new(), Vec::new());
     }
     let Ok(snap) = uia::inspect_window(active.hwnd, 10, 120) else {
-        return String::new();
+        return (String::new(), Vec::new());
     };
-    snap.elements
-        .into_iter()
-        .filter(|e| e.is_enabled && e.width > 8 && e.height > 8 && !e.name.trim().is_empty())
-        .map(|e| {
-            let cx = (((e.x + e.width / 2) as f64 / sw as f64) * 1000.0).round() as i32;
-            let cy = (((e.y + e.height / 2) as f64 / sh as f64) * 1000.0).round() as i32;
-            let name: String = e.name.trim().chars().take(28).collect();
-            format!("{} \"{}\" @({},{})", e.control_type, name, cx.clamp(0, 1000), cy.clamp(0, 1000))
-        })
-        .collect::<Vec<_>>()
-        .join(" | ")
+    let mut targets = Vec::new();
+    let mut parts = Vec::new();
+    for e in snap.elements {
+        if !e.is_enabled || e.width <= 8 || e.height <= 8 || e.name.trim().is_empty() {
+            continue;
+        }
+        let cx_px = e.x + e.width / 2;
+        let cy_px = e.y + e.height / 2;
+        let cx_norm = (((cx_px as f64 / sw as f64) * 1000.0).round() as i64).clamp(0, 1000);
+        let cy_norm = (((cy_px as f64 / sh as f64) * 1000.0).round() as i64).clamp(0, 1000);
+        let idx = targets.len();
+        let short_name: String = e.name.trim().chars().take(28).collect();
+        parts.push(format!("[{idx}] {} \"{}\" @({cx_norm},{cy_norm})", e.control_type, short_name));
+        targets.push(UiaTarget {
+            hwnd: active.hwnd,
+            control_type: e.control_type,
+            name: e.name.trim().to_string(),
+            cx_px,
+            cy_px,
+            cx_norm,
+            cy_norm,
+        });
+    }
+    (parts.join(" | "), targets)
 }
 
 fn compact_windows_text() -> String {
@@ -383,7 +407,7 @@ pub async fn run_computer_task(
             safe_b64.clone()
         };
         let windows_info = compact_windows_text();
-        let uia_info = compact_uia_text(sw, sh);
+        let (uia_info, uia_targets) = compact_uia_info(sw, sh);
 
         recorder.record_frame(
             &format!("cu_s{step}_in"),
@@ -712,6 +736,43 @@ pub async fn run_computer_task(
                     Err(e) => {
                         shared.log("warn", format!("CU[{step}] set_window_state({hwnd}, {st}) failed: {e}"));
                         history.push(format!("step {step}: set_window_state failed ({e})"));
+                    }
+                }
+            }
+            "invoke_element" => {
+                if is_cancelled() {
+                    let res = json!({ "ok": false, "error": "Cancelled.", "steps": step - 1 });
+                    set_prog("cancelled", step - 1, "cancelled".to_string(), Some(res.clone()));
+                    return res;
+                }
+                let idx = action.get("index").and_then(|v| v.as_u64()).unwrap_or(usize::MAX as u64) as usize;
+                let Some(target) = uia_targets.get(idx) else {
+                    history.push(format!("step {step}: invoke_element({idx}) failed — index out of range"));
+                    continue;
+                };
+                match uia::invoke_by_name(target.hwnd, target.name.clone(), target.control_type.clone()) {
+                    Ok(detail) => {
+                        last_click_px = None;
+                        let settle_ms = ai_wait_ms.unwrap_or(350);
+                        tokio::time::sleep(Duration::from_millis(settle_ms)).await;
+                        let (fb, _new_seq) = record_action_feedback(recorder, step, &kind, settle_ms, stream, &pre_thumb, pre_seq);
+                        history.push(format!("step {step}: invoke_element([{idx}] \"{}\") ok ({detail}){fb}", target.name.chars().take(28).collect::<String>()));
+                    }
+                    Err(e) => {
+                        // Graceful fallback: click exact UIA bounding-box center if InvokePattern isn't supported.
+                        shared.emit_fx(json!({
+                            "type": "click",
+                            "x": target.cx_norm,
+                            "y": target.cy_norm,
+                            "clicks": 1,
+                            "label": reason,
+                        }));
+                        let _ = input::click_at_ex(shared, target.cx_px, target.cy_px, "left", 1);
+                        last_click_px = Some((target.cx_px, target.cy_px, target.cx_norm, target.cy_norm));
+                        let settle_ms = ai_wait_ms.unwrap_or(350);
+                        tokio::time::sleep(Duration::from_millis(settle_ms)).await;
+                        let (fb, _new_seq) = record_action_feedback(recorder, step, "invoke_fallback_click", settle_ms, stream, &pre_thumb, pre_seq);
+                        history.push(format!("step {step}: invoke_element([{idx}]) fell back to click({},{}) ({e}){fb}", target.cx_norm, target.cy_norm));
                     }
                 }
             }
