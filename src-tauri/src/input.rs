@@ -293,19 +293,40 @@ fn send_move_abs(x: i32, y: i32, vx: i32, vy: i32, vw: i32, vh: i32) -> Result<(
     send_single(move_in)
 }
 
-/// Moves the real Windows cursor smoothly along an ease-in-out cubic curve (Skydive-style),
-/// checking `state.is_active()` on every frame so physical takeover or Esc×2 halts mid-motion.
+/// Moves the real Windows cursor smoothly along a human-like Cubic Bezier arc
+/// with ease-in-out velocity and distance-aware duration, checking `state.is_active()`
+/// on every frame so physical takeover or Esc×2 halts mid-motion.
 pub fn smooth_move_to(state: &SharedState, target_x: i32, target_y: i32, duration_ms: u64) -> Result<(), String> {
     let mut start = POINT::default();
     unsafe {
         let _ = GetCursorPos(&mut start);
     }
     let (vx, vy, vw, vh) = virtual_screen_metrics();
-    let steps = (duration_ms / 8).clamp(12, 120) as usize;
-    let step_delay = Duration::from_millis((duration_ms / steps as u64).max(4));
-
     let dx = (target_x - start.x) as f64;
     let dy = (target_y - start.y) as f64;
+    let dist = (dx * dx + dy * dy).sqrt();
+
+    // Distance-aware glide duration (snappy for nearby buttons, smooth arc across the monitor).
+    let auto_dur = if dist < 40.0 {
+        duration_ms.clamp(90, 160)
+    } else {
+        (dist * 0.28 + 120.0).round().clamp(160.0, 420.0) as u64
+    };
+    let steps = (auto_dur / 8).clamp(14, 60) as usize;
+    let step_delay = Duration::from_millis((auto_dur / steps as u64).max(5));
+
+    // Gentle perpendicular Bezier curve offset (zero overshoot on short hops).
+    let (nx, ny) = if dist > 1.0 {
+        (-dy / dist, dx / dist)
+    } else {
+        (0.0, 0.0)
+    };
+    let sign = if ((start.x ^ target_y) & 1) == 0 { 1.0 } else { -1.0 };
+    let arc = (dist * 0.14).min(68.0) * sign;
+    let cp1x = start.x as f64 + dx * 0.30 + nx * arc;
+    let cp1y = start.y as f64 + dy * 0.30 + ny * arc;
+    let cp2x = start.x as f64 + dx * 0.72 + nx * (arc * 0.45);
+    let cp2y = start.y as f64 + dy * 0.72 + ny * (arc * 0.45);
 
     state
         .injecting_input
@@ -316,14 +337,21 @@ pub fn smooth_move_to(state: &SharedState, target_x: i32, target_y: i32, duratio
                 return Err("Mouse motion interrupted (user takeover or stop).".to_string());
             }
             let t = i as f64 / steps as f64;
-            let eased = if t < 0.5 {
+            let u = if t < 0.5 {
                 4.0 * t * t * t
             } else {
                 1.0 - (-2.0 * t + 2.0).powi(3) / 2.0
             };
-            let cx = (start.x as f64 + dx * eased).round() as i32;
-            let cy = (start.y as f64 + dy * eased).round() as i32;
-            send_move_abs(cx, cy, vx, vy, vw, vh)?;
+            let omt = 1.0 - u;
+            let bx = omt * omt * omt * start.x as f64
+                + 3.0 * omt * omt * u * cp1x
+                + 3.0 * omt * u * u * cp2x
+                + u * u * u * target_x as f64;
+            let by = omt * omt * omt * start.y as f64
+                + 3.0 * omt * omt * u * cp1y
+                + 3.0 * omt * u * u * cp2y
+                + u * u * u * target_y as f64;
+            send_move_abs(bx.round() as i32, by.round() as i32, vx, vy, vw, vh)?;
             thread::sleep(step_delay);
         }
         Ok(())

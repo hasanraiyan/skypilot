@@ -184,6 +184,39 @@
         90% { opacity: 1; transform: scale(1) translateY(0); }
         100% { opacity: 0; transform: scale(0.96) translateY(-6px); }
       }
+
+      /* Sleek animated SkyPilot virtual AI pointer + fading trail */
+      #ai-cursor {
+        position: fixed;
+        left: 0;
+        top: 0;
+        width: 28px;
+        height: 28px;
+        pointer-events: none;
+        opacity: 0;
+        transform: translate3d(50vw, 50vh, 0);
+        transform-origin: 4px 3px;
+        transition: opacity 260ms ease;
+        filter: drop-shadow(0 4px 10px rgba(37, 99, 235, 0.55));
+        z-index: 9999;
+      }
+      #ai-cursor.visible {
+        opacity: 1;
+      }
+      .cursor-trail-dot {
+        position: fixed;
+        width: 7px;
+        height: 7px;
+        border-radius: 999px;
+        background: rgba(59, 130, 246, 0.72);
+        transform: translate(-50%, -50%) scale(1);
+        pointer-events: none;
+        animation: trail-fade 520ms ease-out forwards;
+      }
+      @keyframes trail-fade {
+        0% { opacity: 0.78; transform: translate(-50%, -50%) scale(1); }
+        100% { opacity: 0; transform: translate(-50%, -50%) scale(0.2); }
+      }
     </style>
   </head>
   <body>
@@ -208,12 +241,65 @@
     <div id="ann-label-layer"></div>
     <div id="visual-card-host"></div>
     <div id="fx-layer"></div>
+    <div id="ai-cursor" aria-hidden="true">
+      <svg width="28" height="28" viewBox="0 0 28 28" fill="none">
+        <path d="M4.5 3.5L22.5 11.2L14.1 13.9L11.2 22.5L4.5 3.5Z" fill="#2563eb" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"/>
+      </svg>
+    </div>
 
     <script type="module">
       import { listen } from "@tauri-apps/api/event";
 
       const glow = document.getElementById("edge-glow");
       const fxLayer = document.getElementById("fx-layer");
+      const aiCursor = document.getElementById("ai-cursor");
+      let curX = window.innerWidth * 0.5;
+      let curY = window.innerHeight * 0.5;
+      let targetX = curX;
+      let targetY = curY;
+      let curAngle = 0;
+      let cursorRaf = null;
+      let cursorHideTimer = null;
+      let lastTrailTime = 0;
+
+      function animateCursorTo(nx, ny, onArrive) {
+        targetX = (Math.max(0, Math.min(1000, nx)) / 1000) * window.innerWidth;
+        targetY = (Math.max(0, Math.min(1000, ny)) / 1000) * window.innerHeight;
+        aiCursor.classList.add("visible");
+        if (cursorHideTimer) clearTimeout(cursorHideTimer);
+        cursorHideTimer = setTimeout(() => aiCursor.classList.remove("visible"), 2200);
+        if (cursorRaf) cancelAnimationFrame(cursorRaf);
+
+        const step = (ts) => {
+          const dx = targetX - curX;
+          const dy = targetY - curY;
+          const dist = Math.hypot(dx, dy);
+          if (dist < 1.5) {
+            curX = targetX;
+            curY = targetY;
+            aiCursor.style.transform = `translate3d(${curX - 4}px, ${curY - 3}px, 0) rotate(${curAngle.toFixed(1)}deg)`;
+            cursorRaf = null;
+            if (onArrive) onArrive();
+            return;
+          }
+          curX += dx * 0.24;
+          curY += dy * 0.24;
+          const desiredAngle = Math.max(-22, Math.min(22, dx * 0.08));
+          curAngle += (desiredAngle - curAngle) * 0.2;
+          aiCursor.style.transform = `translate3d(${curX - 4}px, ${curY - 3}px, 0) rotate(${curAngle.toFixed(1)}deg)`;
+          if (ts - lastTrailTime > 26 && dist > 14) {
+            lastTrailTime = ts;
+            const dot = document.createElement("div");
+            dot.className = "cursor-trail-dot";
+            dot.style.left = `${curX.toFixed(1)}px`;
+            dot.style.top = `${curY.toFixed(1)}px`;
+            fxLayer.appendChild(dot);
+            setTimeout(() => dot.remove(), 540);
+          }
+          cursorRaf = requestAnimationFrame(step);
+        };
+        cursorRaf = requestAnimationFrame(step);
+      }
       const trailSvg = document.getElementById("trail-svg");
       const annSvgLayer = document.getElementById("ann-svg-layer");
       const annLabelLayer = document.getElementById("ann-label-layer");
@@ -474,10 +560,20 @@
         const p = ev.payload || {};
         if (p.type === "active") {
           glow.classList.toggle("active", Boolean(p.on));
+          if (!p.on) aiCursor.classList.remove("visible");
         } else if (p.type === "click") {
-          spawnClick(p.x ?? 500, p.y ?? 500, p.clicks ?? 1, p.label ?? "");
+          const cx = p.x ?? 500;
+          const cy = p.y ?? 500;
+          animateCursorTo(cx, cy, () => spawnClick(cx, cy, p.clicks ?? 1, p.label ?? ""));
         } else if (p.type === "drag") {
-          spawnDrag(p.x1 ?? 0, p.y1 ?? 0, p.x2 ?? 0, p.y2 ?? 0);
+          const x1 = p.x1 ?? 0;
+          const y1 = p.y1 ?? 0;
+          const x2 = p.x2 ?? 0;
+          const y2 = p.y2 ?? 0;
+          animateCursorTo(x1, y1, () => {
+            animateCursorTo(x2, y2, null);
+            spawnDrag(x1, y1, x2, y2);
+          });
         } else if (p.type === "annotate") {
           spawnAnnotations(p.shapes || [], p.durationMs);
         } else if (p.type === "clear_annotations") {
