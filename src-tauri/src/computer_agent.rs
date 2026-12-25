@@ -540,6 +540,9 @@ pub async fn run_computer_task(
                         .is_ok()
                 };
                 if nav_ok {
+                    // Let the browser paint the new page before `cu_done` captures the fresh screenshot
+                    // so Live never thinks navigation failed and fires a duplicate NavigateUrl call!
+                    tokio::time::sleep(Duration::from_millis(900)).await;
                     let summary = format!("Navigated to '{url}' directly (0 LLM calls).");
                     let dur_ms = task_start.elapsed().as_millis() as u64;
                     shared.log("ok", format!("Fast-path: {summary}"));
