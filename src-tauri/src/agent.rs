@@ -1018,6 +1018,8 @@ async fn run_persistent_loop(
     let mut last_prompt_tokens: u64 = 0;
     let mut user_turn_seq: u64 = 0;
     let mut active_task_turn_seq: u64 = 0;
+    let mut pending_task_notifies: std::collections::VecDeque<(String, Value)> = std::collections::VecDeque::new();
+    let mut notify_flush_tick = tokio::time::interval(Duration::from_millis(120));
     let mut idle_tick = tokio::time::interval(Duration::from_secs(5));
     let mut outcome = LoopOutcome::CleanExit;
 
@@ -1054,11 +1056,10 @@ async fn run_persistent_loop(
             }
         }
 
-        tokio::select! {
-            // Async background computer_agent completion notifier — wakes gemini-4-live immediately
-            // WITH a fresh post-task screenshot + active window context so Live can plan the next micro-step!
-            Some((tid, res)) = task_done_rx.recv() => {
-                // Suppress stale cancelled task notifications if a newer task already took over.
+        // Flush queued background-task notifications only once the AI finishes speaking
+        // so `clientContent` + `turnComplete: true` never cuts the AI off mid-sentence (`ai.barge_in`).
+        if !speaking {
+            if let Some((tid, res)) = pending_task_notifies.pop_front() {
                 let was_cancelled = res.get("error").and_then(|v| v.as_str()) == Some("Cancelled.");
                 let another_running = bg_tasks
                     .lock()
@@ -1071,54 +1072,66 @@ async fn run_persistent_loop(
                         })
                     })
                     .unwrap_or(false);
-                if was_cancelled && another_running {
-                    continue;
-                }
-                last_activity = Instant::now();
-                user_turn_since_reply = true;
-                suppressing_repeat = false;
-                let ok = res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
-                let brief = res
-                    .get("summary")
-                    .or_else(|| res.get("error"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .chars()
-                    .take(110)
-                    .collect::<String>();
-                if let Ok(mut rt) = manager.recent_tasks.lock() {
-                    rt.push(format!("{tid} ({}): {brief}", if ok { "ok" } else { "fail" }));
-                    if rt.len() > 3 {
-                        let drop_n = rt.len() - 3;
-                        rt.drain(0..drop_n);
+                if !(was_cancelled && another_running) {
+                    last_activity = Instant::now();
+                    user_turn_since_reply = true;
+                    suppressing_repeat = false;
+                    let ok = res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let brief = res
+                        .get("summary")
+                        .or_else(|| res.get("error"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .chars()
+                        .take(110)
+                        .collect::<String>();
+                    if let Ok(mut rt) = manager.recent_tasks.lock() {
+                        rt.push(format!("{tid} ({}): {brief}", if ok { "ok" } else { "fail" }));
+                        if rt.len() > 3 {
+                            let drop_n = rt.len() - 3;
+                            rt.drain(0..drop_n);
+                        }
                     }
-                }
-                let active_win = active_window_summary();
-                let note = format!(
-                    "[BACKGROUND TASK {tid} {}] active=\"{active_win}\" result={res}\nInspect the attached fresh screenshot to decide the NEXT single small step, or confirm done if the user's goal is now visibly achieved.",
-                    if ok { "COMPLETED" } else { "FAILED" },
-                );
-                let mut parts = vec![json!({ "text": note })];
-                if live_screen {
-                    if let Some((img_part, seq, thumb)) = capture_masked_screenshot_part(
-                        &live_stream,
-                        &recorder,
-                        &format!("cu_done_{tid}_to_live"),
-                        "cu_done_snapshot",
-                    ) {
-                        parts.push(img_part);
-                        last_sent_frame_seq = seq;
-                        last_sent_thumb = Some(thumb);
+                    let active_win = active_window_summary();
+                    let note = format!(
+                        "[BACKGROUND TASK {tid} {}] active=\"{active_win}\" result={res}\nInspect the attached fresh screenshot to decide the NEXT single small step, or confirm done if the user's goal is now visibly achieved.",
+                        if ok { "COMPLETED" } else { "FAILED" },
+                    );
+                    let mut parts = vec![json!({ "text": note })];
+                    if live_screen {
+                        if let Some((img_part, seq, thumb)) = capture_masked_screenshot_part(
+                            &live_stream,
+                            &recorder,
+                            &format!("cu_done_{tid}_to_live"),
+                            "cu_done_snapshot",
+                        ) {
+                            parts.push(img_part);
+                            last_sent_frame_seq = seq;
+                            last_sent_thumb = Some(thumb);
+                        }
                     }
+                    recorder.record_event("cu.notify_live", json!({ "taskId": tid, "ok": ok, "active": active_win, "result": res, "withScreenshot": parts.len() > 1 }));
+                    let msg = json!({
+                        "clientContent": {
+                            "turns": [{ "role": "user", "parts": parts }],
+                            "turnComplete": true
+                        }
+                    });
+                    let _ = write.send(Message::Text(msg.to_string())).await;
                 }
-                recorder.record_event("cu.notify_live", json!({ "taskId": tid, "ok": ok, "active": active_win, "result": res, "withScreenshot": parts.len() > 1 }));
-                let msg = json!({
-                    "clientContent": {
-                        "turns": [{ "role": "user", "parts": parts }],
-                        "turnComplete": true
-                    }
-                });
-                let _ = write.send(Message::Text(msg.to_string())).await;
+            }
+        }
+
+        tokio::select! {
+            // Wake every 120ms when a notification is waiting for AI speech to end.
+            _ = notify_flush_tick.tick(), if !pending_task_notifies.is_empty() => {}
+
+            // Async background computer_agent completion notifier — queued if AI is still speaking!
+            Some((tid, res)) = task_done_rx.recv() => {
+                if speaking {
+                    recorder.record_event("cu.notify_deferred", json!({ "taskId": tid, "reason": "ai_speaking" }));
+                }
+                pending_task_notifies.push_back((tid, res));
             }
 
             Some(vad_ev) = vad_rx.recv() => {
