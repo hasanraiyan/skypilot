@@ -338,6 +338,8 @@ pub fn detect_browser_profile(hwnd: isize, process_name: &str, title: &str) -> O
                 || lower.starts_with("customize and control")
                 || lower.starts_with("settings and more")
                 || lower.contains("google apps")
+                || lower.contains("control your music")
+                || lower.contains("media")
                 || lower.contains("send to your device")
                 || lower.contains("pinned")
                 || lower.contains("translate")

@@ -37,16 +37,23 @@ fn save_store(store: &RecipeStore) {
 
 fn normalize_tokens(text: &str) -> Vec<String> {
     const STOP: &[&str] = &[
-        "the", "a", "an", "on", "to", "in", "for", "of", "my",
+        "the", "a", "an", "on", "to", "in", "for", "of", "my", "with", "using", "via",
         "open", "launch", "start", "double", "click", "doubleclick",
         "desktop", "shortcut", "icon", "app", "application", "profile",
-        "window", "please", "pls",
+        "window", "please", "pls", "google",
     ];
-    text.to_lowercase()
+    let mut out = Vec::new();
+    for tok in text
+        .to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
         .filter(|t| !t.is_empty() && !STOP.contains(t))
-        .map(|t| t.to_string())
-        .collect()
+    {
+        let s = tok.to_string();
+        if !out.contains(&s) {
+            out.push(s);
+        }
+    }
+    out
 }
 
 /// Returns true only when `goal` is a pure single-shortcut launch request
@@ -194,6 +201,9 @@ mod tests {
         let tokens_raiyan = normalize_tokens("Double click the Raiyan - Chrome desktop shortcut");
         assert!(match_score(&tokens_raiyan, "Raiyan - Chrome").is_some());
         assert!(match_score(&tokens_raiyan, "Sadique - Chrome").is_none());
+
+        let tokens_verbose = normalize_tokens("Open Google Chrome using the Raiyan - Chrome profile shortcut");
+        assert!(match_score(&tokens_verbose, "Raiyan - Chrome").is_some());
 
         let tokens_generic = normalize_tokens("Open Chrome");
         // Generic "Open Chrome" must NOT blindly match a profile-specific shortcut.

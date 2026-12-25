@@ -1389,6 +1389,15 @@ async fn run_persistent_loop(
                                 )
                                 }
                             } else if name == "wait_for_change" {
+                                if active_bg_tasks.load(Ordering::SeqCst) > 0 {
+                                    (
+                                        json!({
+                                            "ok": false,
+                                            "error": "A background computer-use task is currently running. Do NOT call wait_for_change or run_computer_task — wait silently for its automatic completion notification."
+                                        }),
+                                        None,
+                                    )
+                                } else {
                                 let timeout_ms = args
                                     .get("timeoutMs")
                                     .and_then(|v| v.as_u64())
@@ -1449,6 +1458,7 @@ async fn run_persistent_loop(
                                     }),
                                     final_img,
                                 )
+                                }
                             } else if name == "check_task_status" {
                                 let tid = args.get("taskId").and_then(|v| v.as_str()).unwrap_or("");
                                 let entry = bg_tasks.lock().ok().and_then(|map| map.get(tid).map(|(_, p)| Arc::clone(p)));
