@@ -279,7 +279,10 @@ fn compact_ui_context() -> Value {
         .find(|w| w.is_active)
         .map(|w| {
             let title: String = w.title.chars().take(48).collect();
-            format!("{} | {}", w.process_name, title)
+            let prof = uia::detect_browser_profile(w.hwnd, &w.process_name, &w.title)
+                .map(|p| format!(" [profile={p}]"))
+                .unwrap_or_default();
+            format!("{}{prof} | {}", w.process_name, title)
         });
     let open: Vec<String> = wins
         .iter()
@@ -287,7 +290,10 @@ fn compact_ui_context() -> Value {
         .map(|w| {
             let mark = if w.is_active { "*" } else { "" };
             let title: String = w.title.chars().take(28).collect();
-            format!("{}{mark}:{}", w.process_name.trim_end_matches(".exe"), title)
+            let prof = uia::detect_browser_profile(w.hwnd, &w.process_name, &w.title)
+                .map(|p| format!("[{p}]"))
+                .unwrap_or_default();
+            format!("{}{mark}{prof}:{}", w.process_name.trim_end_matches(".exe"), title)
         })
         .collect();
     json!({
@@ -1382,6 +1388,67 @@ async fn run_persistent_loop(
                                     None,
                                 )
                                 }
+                            } else if name == "wait_for_change" {
+                                let timeout_ms = args
+                                    .get("timeoutMs")
+                                    .and_then(|v| v.as_u64())
+                                    .unwrap_or(8000)
+                                    .clamp(500, 15000);
+                                let min_diff = args
+                                    .get("minDiff")
+                                    .and_then(|v| v.as_f64())
+                                    .unwrap_or(4.0)
+                                    .clamp(1.0, 30.0) as f32;
+                                let t0 = Instant::now();
+                                let mut changed = false;
+                                let mut final_diff: f32 = 0.0;
+                                let mut final_img: Option<(&'static str, String)> = None;
+                                if let Some(ref stream) = live_stream {
+                                    let baseline = stream
+                                        .capture_fresh(Duration::from_millis(450))
+                                        .or_else(|| stream.latest())
+                                        .map(|f| f.thumb);
+                                    while t0.elapsed() < Duration::from_millis(timeout_ms) {
+                                        if shared.status() != SessionStatus::Active {
+                                            break;
+                                        }
+                                        tokio::time::sleep(Duration::from_millis(300)).await;
+                                        if let Some(frame) = stream.capture_fresh(Duration::from_millis(350)) {
+                                            if let Some(ref base) = baseline {
+                                                let d = vision_policy::thumbnail_diff(base, &frame.thumb);
+                                                final_diff = d;
+                                                if d >= min_diff {
+                                                    changed = true;
+                                                    let (sw, sh) = input::primary_screen_size();
+                                                    if let Some(safe) = privacy::prepare_jpeg_for_upload(&frame.jpeg_b64, sw, sh) {
+                                                        final_img = Some(("image/jpeg", safe));
+                                                    }
+                                                    last_sent_frame_seq = frame.seq;
+                                                    last_sent_thumb = Some(frame.thumb);
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if final_img.is_none() {
+                                        if let Some(frame) = stream.capture_fresh(Duration::from_millis(400)).or_else(|| stream.latest()) {
+                                            let (sw, sh) = input::primary_screen_size();
+                                            if let Some(safe) = privacy::prepare_jpeg_for_upload(&frame.jpeg_b64, sw, sh) {
+                                                final_img = Some(("image/jpeg", safe));
+                                            }
+                                        }
+                                    }
+                                    stream.set_armed(false);
+                                }
+                                (
+                                    json!({
+                                        "ok": true,
+                                        "changed": changed,
+                                        "diff": (final_diff * 10.0).round() / 10.0,
+                                        "waitedMs": t0.elapsed().as_millis() as u64,
+                                    }),
+                                    final_img,
+                                )
                             } else if name == "check_task_status" {
                                 let tid = args.get("taskId").and_then(|v| v.as_str()).unwrap_or("");
                                 let entry = bg_tasks.lock().ok().and_then(|map| map.get(tid).map(|(_, p)| Arc::clone(p)));

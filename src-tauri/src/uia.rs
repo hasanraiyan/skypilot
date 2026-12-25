@@ -255,6 +255,111 @@ unsafe fn extract_element_text(el: &IUIAutomationElement) -> Option<String> {
     None
 }
 
+/// Best-effort browser profile detection for Chromium windows (Chrome / Edge / Brave).
+/// Reads the top-right toolbar profile avatar button name via UIA (cached briefly per hwnd+title).
+pub fn detect_browser_profile(hwnd: isize, process_name: &str, title: &str) -> Option<String> {
+    let is_chromium = process_name.eq_ignore_ascii_case("chrome.exe")
+        || process_name.eq_ignore_ascii_case("msedge.exe")
+        || process_name.eq_ignore_ascii_case("brave.exe");
+    if !is_chromium || title.trim().is_empty() {
+        return None;
+    }
+
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    use std::sync::{Mutex, OnceLock};
+
+    static CACHE: OnceLock<Mutex<std::collections::HashMap<isize, (u64, Option<String>)>>> =
+        OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let mut hasher = DefaultHasher::new();
+    title.hash(&mut hasher);
+    let title_hash = hasher.finish();
+    if let Ok(g) = cache.lock() {
+        if let Some((h, prof)) = g.get(&hwnd) {
+            if *h == title_hash {
+                return prof.clone();
+            }
+        }
+    }
+
+    let found = with_uia(move |uia| unsafe {
+        let root = uia
+            .ElementFromHandle(HWND(hwnd as *mut _))
+            .map_err(|e| e.to_string())?;
+        let rect = root.CurrentBoundingRectangle().map_err(|e| e.to_string())?;
+        let win_right = rect.right;
+        let win_top = rect.top;
+
+        let cond = uia
+            .CreateTrueCondition()
+            .map_err(|e| e.to_string())?;
+        let arr = root
+            .FindAll(TreeScope_Descendants, &cond)
+            .map_err(|e| e.to_string())?;
+        let total = arr.Length().unwrap_or(0).min(140) as usize;
+
+        const SKIP: &[&str] = &[
+            "minimize", "maximize", "restore", "close", "back", "forward", "reload",
+            "home", "extensions", "chrome", "side panel", "bookmark this tab",
+            "new tab", "tab search", "view site information", "share", "read aloud",
+            "customize and control google chrome", "settings and more", "favorites",
+            "downloads", "history", "copilot", "menu", "more", "google", "you",
+            "profile", "account", "sign in", "incognito",
+        ];
+
+        for i in 0..total {
+            let Ok(el) = arr.GetElement(i as i32) else {
+                continue;
+            };
+            let Ok(ct) = el.CurrentControlType() else {
+                continue;
+            };
+            if ct.0 != UIA_ButtonControlTypeId.0 {
+                continue;
+            }
+            let Ok(r) = el.CurrentBoundingRectangle() else {
+                continue;
+            };
+            // Toolbar profile button sits near the top-right corner of the browser window.
+            if r.top < win_top || r.top > win_top + 140 || r.right < win_right - 220 {
+                continue;
+            }
+            let name = el
+                .CurrentName()
+                .ok()
+                .map(|s| s.to_string().trim().to_string())
+                .unwrap_or_default();
+            if name.is_empty() || name.len() > 36 {
+                continue;
+            }
+            let lower = name.to_lowercase();
+            if SKIP.iter().any(|k| lower == *k)
+                || lower.starts_with("customize and control")
+                || lower.starts_with("settings and more")
+                || lower.contains("google apps")
+                || lower.contains("close")
+                || lower.contains("minimize")
+                || lower.contains("maximize")
+                || lower.contains("restore")
+            {
+                continue;
+            }
+            if r.right - r.left <= 64 && r.bottom - r.top <= 64 {
+                return Ok(Some(name));
+            }
+        }
+        Ok(None)
+    })
+    .ok()
+    .flatten();
+
+    if let Ok(mut g) = cache.lock() {
+        g.insert(hwnd, (title_hash, found.clone()));
+    }
+    found
+}
+
 /// Invokes a named control semantically via UIA InvokePattern.
 /// Returns the bounding center `(cx, cy)` if the caller wants to fall back to `click_at`.
 pub fn invoke_by_name(hwnd: isize, target_name: String, control_type: String) -> Result<String, String> {

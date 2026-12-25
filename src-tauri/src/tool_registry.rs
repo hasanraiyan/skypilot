@@ -47,6 +47,7 @@ pub const ACTIVE_TOOLS: &[&str] = &[
     "cancel_task",
     // Timing
     "wait_ms",
+    "wait_for_change",
 ];
 
 /// Returns true only if `name` is currently registered in `ACTIVE_TOOLS`.
@@ -504,6 +505,23 @@ pub fn all_tools() -> Vec<ToolEntry> {
                 })
             },
         },
+        ToolEntry {
+            name: "wait_for_change",
+            group: ToolGroup::System,
+            declaration: || {
+                json!({
+                    "name": "wait_for_change",
+                    "description": "Smartly waits until the screen visibly changes (e.g. an image finishes generating, a page finishes loading, or a dialog appears) and returns immediately with a fresh screenshot. Always prefer this over repeated wait_ms calls!",
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "timeoutMs": { "type": "INTEGER", "description": "Optional max wait time in ms (500-15000, default 8000)." },
+                            "minDiff": { "type": "NUMBER", "description": "Optional perceptual change threshold (1.0-30.0, default 4.0)." }
+                        }
+                    }
+                })
+            },
+        },
     ]
 }
 
@@ -597,7 +615,7 @@ mod tests {
     #[test]
     fn all_tools_have_unique_names() {
         let tools = all_tools();
-        assert_eq!(tools.len(), 27);
+        assert_eq!(tools.len(), 28);
         let mut seen = HashSet::new();
         for t in &tools {
             assert!(seen.insert(t.name), "Duplicate tool name: {}", t.name);
@@ -610,7 +628,7 @@ mod tests {
     fn active_declarations_match_async_dual_brain_six() {
         let payload = active_declarations();
         let decls = payload[0]["functionDeclarations"].as_array().unwrap();
-        assert_eq!(decls.len(), 6);
+        assert_eq!(decls.len(), 7);
         let names: HashSet<&str> = decls.iter().map(|d| d["name"].as_str().unwrap()).collect();
         for expected in [
             "capture_screen",
@@ -619,6 +637,7 @@ mod tests {
             "check_task_status",
             "cancel_task",
             "wait_ms",
+            "wait_for_change",
         ] {
             assert!(names.contains(expected), "Missing active tool: {expected}");
         }
@@ -630,10 +649,11 @@ mod tests {
     #[test]
     fn summary_mentions_counts_and_groups() {
         let s = active_summary();
-        assert!(s.starts_with("6/27 tools registered"));
+        assert!(s.starts_with("7/28 tools registered"));
         assert!(s.contains("vision:capture_screen"));
         assert!(s.contains("vision:render_visual"));
         assert!(s.contains("vision:run_computer_task"));
         assert!(s.contains("system:wait_ms"));
+        assert!(s.contains("system:wait_for_change"));
     }
 }

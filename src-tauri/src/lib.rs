@@ -10,6 +10,7 @@ mod overlay;
 mod policy;
 mod privacy;
 mod provider;
+mod recipes;
 mod safety;
 mod session_recorder;
 mod state;

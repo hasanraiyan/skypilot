@@ -1,5 +1,5 @@
 use crate::{
-    capture, credentials, input, loop_guard, overlay, policy, privacy, session_recorder,
+    capture, credentials, input, loop_guard, overlay, policy, privacy, recipes, session_recorder,
     state::SharedState, uia, vision_policy, windows_api,
 };
 use serde_json::{json, Value};
@@ -34,6 +34,7 @@ fn system_prompt() -> &'static str {
      a compact list of currently open windows, the user's goal, and your recent step history. \
      Return EXACTLY ONE JSON object describing the single next action (no markdown, no extra text): \
      - {\"action\":\"click\",\"x\":int,\"y\":int,\"button\":\"left\"|\"right\",\"clicks\":1|2,\"reason\":str} \
+     - {\"action\":\"click_and_type\",\"x\":int,\"y\":int,\"text\":str,\"submit\":bool,\"reason\":str}  (FAST atomic combo: clicks the input box, pastes text, and optionally presses Enter in 1 step — prefer this over separate click+type+enter!) \
      - {\"action\":\"drag\",\"x1\":int,\"y1\":int,\"x2\":int,\"y2\":int,\"reason\":str} \
      - {\"action\":\"scroll\",\"delta\":int,\"x\":int,\"y\":int,\"reason\":str}  (negative delta scrolls down) \
      - {\"action\":\"type\",\"text\":str,\"submit\":bool,\"reason\":str}  (set submit:true to press Enter right after typing a URL or search query) \
@@ -238,7 +239,10 @@ fn compact_windows_text() -> String {
                 ""
             };
             let title: String = w.title.chars().take(32).collect();
-            format!("hwnd={} {}{star}{st}: {}", w.hwnd, w.process_name, title)
+            let prof = uia::detect_browser_profile(w.hwnd, &w.process_name, &w.title)
+                .map(|p| format!(" [profile={p}]"))
+                .unwrap_or_default();
+            format!("hwnd={} {}{star}{st}{prof}: {}", w.hwnd, w.process_name, title)
         })
         .collect::<Vec<_>>()
         .join(" | ")
@@ -249,9 +253,9 @@ fn action_signature(action: &Value) -> Value {
     if let Some(obj) = sig.as_object_mut() {
         obj.remove("reason");
         obj.remove("wait_ms");
-        // Quantize click coordinates to a 16-unit grid so jittered repeat clicks
+        // Quantize click/click_and_type coordinates to a 16-unit grid so jittered repeat clicks
         // like (30,718) -> (33,716) -> (28,720) are still caught by LoopGuard.
-        if obj.get("action").and_then(|v| v.as_str()) == Some("click") {
+        if matches!(obj.get("action").and_then(|v| v.as_str()), Some("click") | Some("click_and_type")) {
             for axis in ["x", "y"] {
                 if let Some(v) = obj.get(axis).and_then(|v| v.as_i64()) {
                     obj.insert(axis.to_string(), json!(((v + 8) / 16) * 16));
@@ -407,6 +411,28 @@ pub async fn run_computer_task(
         });
         set_prog("failed", 0, "blocked by policy".to_string(), Some(res.clone()));
         return res;
+    }
+
+    // Fast-path recipe cache: launch exact desktop `.lnk` shortcuts directly (0 LLM calls, preserves browser profile args!).
+    if let Some((shortcut_label, lnk_path)) = recipes::resolve_shortcut_for_goal(goal) {
+        let before_hwnds: Vec<isize> = windows_api::list_windows().into_iter().map(|w| w.hwnd).collect();
+        if recipes::launch_shortcut(&lnk_path).is_ok() {
+            shared.log("ok", format!("Fast-path recipe launched shortcut: {shortcut_label}"));
+            recorder.record_event("cu.fast_path", json!({ "goal": goal, "shortcut": shortcut_label }));
+            let spawned = wait_for_new_window(&before_hwnds, 2500).await;
+            let summary = if let Some(swin) = spawned {
+                if !is_cancelled() {
+                    let _ = windows_api::focus_window(swin.hwnd);
+                }
+                format!("Launched '{shortcut_label}' directly (0 LLM calls) and focused '{}'.", swin.label)
+            } else {
+                format!("Launched '{shortcut_label}' directly via desktop shortcut (0 LLM calls).")
+            };
+            recorder.record_event("cu.done", json!({ "steps": 0, "fastPath": true, "summary": summary }));
+            let res = json!({ "ok": true, "fastPath": true, "steps": 0, "summary": summary });
+            set_prog("done", 0, summary, Some(res.clone()));
+            return res;
+        }
     }
 
     let Some(api_key) = credentials::read_api_key() else {
@@ -693,6 +719,69 @@ pub async fn run_computer_task(
                     String::new()
                 };
                 history.push(format!("step {step}: click({nx},{ny},{button},clicks={clicks}) [red crosshair on current screenshot]{spawn_note} — {reason}{fb}"));
+            }
+            "click_and_type" => {
+                if let Some(latest) = stream.latest() {
+                    let drift = vision_policy::thumbnail_diff(&pre_thumb, &latest.thumb);
+                    if drift >= 45.0 {
+                        shared.log("warn", format!("CU[{step}] stale UI (drift={drift:.1}) — re-observing"));
+                        history.push(format!("step {step}: skipped stale click_and_type (drift={drift:.1})"));
+                        continue;
+                    }
+                }
+                let nx = action.get("x").and_then(|v| v.as_i64()).unwrap_or(500);
+                let ny = action.get("y").and_then(|v| v.as_i64()).unwrap_or(500);
+                let text = action.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                if crate::policy::is_unsafe_goal(text) {
+                    let res = json!({
+                        "ok": false,
+                        "blocked": true,
+                        "error": "Blocked by SkyPilot safety policy: refused to type explicit/adult URL or text.",
+                        "steps": step
+                    });
+                    recorder.record_event("policy.blocked", json!({ "step": step, "action": "click_and_type", "reason": "unsafe_or_explicit_content" }));
+                    set_prog("failed", step, "blocked by policy".to_string(), Some(res.clone()));
+                    return res;
+                }
+                let submit = action.get("submit").and_then(|v| v.as_bool()).unwrap_or(false);
+                let (px, py) = norm_to_px(nx, ny, sw, sh);
+                shared.emit_fx(json!({
+                    "type": "click",
+                    "x": nx,
+                    "y": ny,
+                    "clicks": 1,
+                    "label": reason,
+                }));
+                if let Err(e) = input::click_at_ex(shared, px, py, "left", 1) {
+                    return json!({ "ok": false, "error": e, "steps": step });
+                }
+                let marked = overlay::annotate_jpeg_b64(&safe_b64, sw, sh, overlay::ActionMarker::Click { x: px, y: py });
+                recorder.record_frame(
+                    &format!("cu_s{step}_click_type"),
+                    "image/jpeg",
+                    &marked,
+                    json!({ "source": "computer_agent_mark", "step": step, "norm": [nx, ny], "px": [px, py], "submit": submit }),
+                );
+                last_click_px = Some((px, py, nx, ny));
+                tokio::time::sleep(Duration::from_millis(140)).await;
+                if is_cancelled() {
+                    let res = json!({ "ok": false, "error": "Cancelled.", "steps": step - 1 });
+                    set_prog("cancelled", step - 1, "cancelled".to_string(), Some(res.clone()));
+                    return res;
+                }
+                if let Err(e) = input::paste_text(shared, text) {
+                    return json!({ "ok": false, "error": e, "steps": step });
+                }
+                if submit {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    if let Err(e) = input::press_vk(shared, 0x0D) {
+                        return json!({ "ok": false, "error": e, "steps": step });
+                    }
+                }
+                let settle_ms = ai_wait_ms.unwrap_or(if submit { 750 } else { 300 });
+                tokio::time::sleep(Duration::from_millis(settle_ms)).await;
+                let (fb, _new_seq) = record_action_feedback(recorder, step, &kind, settle_ms, stream, &pre_thumb, pre_seq);
+                history.push(format!("step {step}: click_and_type({nx},{ny},submit={submit},len={}) [red crosshair] — {reason}{fb}", text.chars().count()));
             }
             "drag" => {
                 let nx1 = action.get("x1").and_then(|v| v.as_i64()).unwrap_or(0);
