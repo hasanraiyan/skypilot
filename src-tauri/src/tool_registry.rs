@@ -48,6 +48,9 @@ pub const ACTIVE_TOOLS: &[&str] = &[
     // Timing
     "wait_ms",
     "wait_for_change",
+    // Zero-GUI instant OS fast-paths
+    "media_key",
+    "open_folder",
 ];
 
 /// Returns true only if `name` is currently registered in `ACTIVE_TOOLS`.
@@ -526,6 +529,41 @@ pub fn all_tools() -> Vec<ToolEntry> {
                 })
             },
         },
+        ToolEntry {
+            name: "media_key",
+            group: ToolGroup::System,
+            declaration: || {
+                json!({
+                    "name": "media_key",
+                    "description": "Instant zero-GUI volume & media control (<50ms, no computer task needed!). Use for mute/unmute, volume up/down, play/pause, next/prev track.",
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "key": { "type": "STRING", "description": "One of: mute, volup, voldown, playpause, next, prev." },
+                            "steps": { "type": "INTEGER", "description": "Optional repeat count (1-10, default 1; use 5 for noticeable volume step)." }
+                        },
+                        "required": ["key"]
+                    }
+                })
+            },
+        },
+        ToolEntry {
+            name: "open_folder",
+            group: ToolGroup::Apps,
+            declaration: || {
+                json!({
+                    "name": "open_folder",
+                    "description": "Instant zero-GUI folder open via File Explorer (<50ms, no computer task needed!).",
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "name": { "type": "STRING", "description": "One of: desktop, downloads, documents, pictures." }
+                        },
+                        "required": ["name"]
+                    }
+                })
+            },
+        },
     ]
 }
 
@@ -619,7 +657,7 @@ mod tests {
     #[test]
     fn all_tools_have_unique_names() {
         let tools = all_tools();
-        assert_eq!(tools.len(), 28);
+        assert_eq!(tools.len(), 30);
         let mut seen = HashSet::new();
         for t in &tools {
             assert!(seen.insert(t.name), "Duplicate tool name: {}", t.name);
@@ -632,7 +670,7 @@ mod tests {
     fn active_declarations_match_async_dual_brain_six() {
         let payload = active_declarations();
         let decls = payload[0]["functionDeclarations"].as_array().unwrap();
-        assert_eq!(decls.len(), 7);
+        assert_eq!(decls.len(), 9);
         let names: HashSet<&str> = decls.iter().map(|d| d["name"].as_str().unwrap()).collect();
         for expected in [
             "capture_screen",
@@ -642,6 +680,8 @@ mod tests {
             "cancel_task",
             "wait_ms",
             "wait_for_change",
+            "media_key",
+            "open_folder",
         ] {
             assert!(names.contains(expected), "Missing active tool: {expected}");
         }
@@ -653,11 +693,13 @@ mod tests {
     #[test]
     fn summary_mentions_counts_and_groups() {
         let s = active_summary();
-        assert!(s.starts_with("7/28 tools registered"));
+        assert!(s.starts_with("9/30 tools registered"));
         assert!(s.contains("vision:capture_screen"));
         assert!(s.contains("vision:render_visual"));
         assert!(s.contains("vision:run_computer_task"));
         assert!(s.contains("system:wait_ms"));
         assert!(s.contains("system:wait_for_change"));
+        assert!(s.contains("system:media_key"));
+        assert!(s.contains("apps:open_folder"));
     }
 }

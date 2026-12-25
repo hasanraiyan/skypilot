@@ -765,6 +765,63 @@ fn execute_tool(
             std::thread::sleep(Duration::from_millis(ms));
             (json!({ "ok": true, "waitedMs": ms, "active": active_window_summary() }), None)
         }
+        "media_key" => {
+            let raw_key = args
+                .get("key")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_lowercase();
+            let mapped = match raw_key.as_str() {
+                "mute" | "volmute" => Some("mute"),
+                "volup" | "volume_up" | "up" => Some("volup"),
+                "voldown" | "volume_down" | "down" => Some("voldown"),
+                "playpause" | "play" | "pause" => Some("playpause"),
+                "next" => Some("media_next"),
+                "prev" | "previous" => Some("media_prev"),
+                _ => None,
+            };
+            let steps = args
+                .get("steps")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(1)
+                .clamp(1, 10);
+            match mapped.and_then(input::vk_from_name) {
+                Some(vk) => {
+                    for _ in 0..steps {
+                        let _ = input::press_vk(state, vk);
+                        std::thread::sleep(Duration::from_millis(35));
+                    }
+                    (json!({ "ok": true, "key": raw_key, "steps": steps }), None)
+                }
+                None => (json!({ "ok": false, "error": format!("Unsupported media key: {raw_key}") }), None),
+            }
+        }
+        "open_folder" => {
+            let name = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_lowercase();
+            let target = std::env::var_os("USERPROFILE").and_then(|p| {
+                let base = std::path::PathBuf::from(p);
+                match name.as_str() {
+                    "desktop" => Some(base.join("Desktop")),
+                    "downloads" => Some(base.join("Downloads")),
+                    "documents" => Some(base.join("Documents")),
+                    "pictures" => Some(base.join("Pictures")),
+                    _ => None,
+                }
+            });
+            match target {
+                Some(dir) => match Command::new("explorer.exe").arg(&dir).spawn() {
+                    Ok(_) => (json!({ "ok": true, "opened": name }), None),
+                    Err(e) => (json!({ "ok": false, "error": e.to_string() }), None),
+                },
+                None => (json!({ "ok": false, "error": format!("Folder '{name}' not allowed (use desktop/downloads/documents/pictures)") }), None),
+            }
+        }
         _ => (json!({ "ok": false, "error": format!("Unknown tool: {name}") }), None),
     }
 }
