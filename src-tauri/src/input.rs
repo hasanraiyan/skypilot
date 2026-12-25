@@ -15,9 +15,77 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY, VK_CONTROL, VK_RETURN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetSystemMetrics, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+    CopyIcon, CreateCursor, DestroyCursor, GetCursorPos, GetSystemMetrics, SetSystemCursor,
+    SystemParametersInfoW, HCURSOR, OCR_APPSTARTING, OCR_CROSS, OCR_HAND, OCR_IBEAM, OCR_NORMAL,
+    OCR_NO, OCR_SIZEALL, OCR_SIZENESW, OCR_SIZENS, OCR_SIZENWSE, OCR_SIZEWE, OCR_UP, OCR_WAIT,
+    SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SPI_SETCURSORS, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
 };
+
+static CURSOR_HIDDEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Replaces standard Windows system cursors with a 1×1 transparent cursor so only
+/// SkyPilot's glowing animated overlay pointer is visible (never two cursors!).
+pub fn hide_system_cursor() {
+    if CURSOR_HIDDEN.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    const AND_MASK: [u8; 4] = [0xFF, 0xFF, 0xFF, 0xFF];
+    const XOR_MASK: [u8; 4] = [0x00, 0x00, 0x00, 0x00];
+    let ids = [
+        OCR_NORMAL,
+        OCR_IBEAM,
+        OCR_WAIT,
+        OCR_CROSS,
+        OCR_UP,
+        OCR_SIZENWSE,
+        OCR_SIZENESW,
+        OCR_SIZEWE,
+        OCR_SIZENS,
+        OCR_SIZEALL,
+        OCR_NO,
+        OCR_HAND,
+        OCR_APPSTARTING,
+    ];
+    unsafe {
+        if let Ok(blank) = CreateCursor(None, 0, 0, 1, 1, AND_MASK.as_ptr() as *const _, XOR_MASK.as_ptr() as *const _) {
+            for id in ids {
+                if let Ok(dup) = CopyIcon(blank) {
+                    let _ = SetSystemCursor(HCURSOR(dup.0), id);
+                }
+            }
+            let _ = DestroyCursor(blank);
+        }
+    }
+}
+
+/// Restores the user's exact Windows system cursor theme immediately (`SPI_SETCURSORS`).
+pub fn restore_system_cursor() {
+    if !CURSOR_HIDDEN.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_SETCURSORS,
+            0,
+            None,
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+    }
+}
+
+/// Always restores the system cursor on startup in case a previous process crashed.
+pub fn force_restore_system_cursor() {
+    CURSOR_HIDDEN.store(false, std::sync::atomic::Ordering::SeqCst);
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_SETCURSORS,
+            0,
+            None,
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+    }
+}
 
 pub fn primary_screen_size() -> (u32, u32) {
     unsafe {

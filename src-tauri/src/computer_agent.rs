@@ -379,9 +379,11 @@ pub async fn run_computer_task(
     struct FxActiveGuard<'a>(&'a SharedState);
     impl<'a> Drop for FxActiveGuard<'a> {
         fn drop(&mut self) {
+            input::restore_system_cursor();
             self.0.emit_fx(json!({ "type": "active", "on": false }));
         }
     }
+    input::hide_system_cursor();
     shared.emit_fx(json!({ "type": "active", "on": true }));
     let _fx_guard = FxActiveGuard(shared);
 

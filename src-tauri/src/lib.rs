@@ -70,6 +70,7 @@ fn pause_session(ctx: State<'_, AppCtx>) -> StateSnapshot {
 #[tauri::command]
 fn stop_session(ctx: State<'_, AppCtx>) -> StateSnapshot {
     ctx.live.stop();
+    input::restore_system_cursor();
     ctx.shared.emit_fx(serde_json::json!({ "type": "active", "on": false }));
     ctx.shared.emit_fx(serde_json::json!({ "type": "clear_annotations" }));
     ctx.shared
@@ -472,6 +473,7 @@ pub fn run() {
             }
 
             shared_for_setup.log("info", "SkyPilot ready (Medium Integrity / UIPI respected)");
+            input::force_restore_system_cursor();
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
