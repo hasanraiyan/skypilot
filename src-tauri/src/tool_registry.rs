@@ -70,7 +70,11 @@ pub fn all_tools() -> Vec<ToolEntry> {
                         "type": "OBJECT",
                         "properties": {
                             "goal": { "type": "STRING", "description": "ONE small, concrete UI step based on what is currently visible on screen (never dump a huge multi-app workflow in one call)." },
-                            "maxSteps": { "type": "INTEGER", "description": "Optional max action steps for this micro-task (1-20, default 10)." }
+                            "maxSteps": { "type": "INTEGER", "description": "Optional max action steps for this micro-task (1-20, default 10)." },
+                            "expect": {
+                                "type": "OBJECT",
+                                "description": "Optional postcondition checked before accepting done: { windowTitleContains?, urlContains?, domContains? }."
+                            }
                         },
                         "required": ["goal"]
                     }

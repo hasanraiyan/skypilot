@@ -47,6 +47,8 @@ fn system_prompt() -> &'static str {
      - {\"action\":\"read_window_text\",\"reason\":str}  (reads full text of the active window directly via UIA — instant & exact for emails/dialogs/articles!) \
      - {\"action\":\"open_url\",\"url\":str,\"reason\":str}  (opens any safe http/https URL directly in the default browser — much faster than typing in the address bar!) \
      - {\"action\":\"launch_app\",\"name\":str,\"reason\":str}  (launches allowlisted apps: chrome, msedge, notepad, calc, mspaint, explorer, code, spotify) \
+     - {\"action\":\"media_key\",\"key\":\"mute\"|\"volup\"|\"voldown\"|\"playpause\"|\"next\"|\"prev\",\"steps\":int,\"reason\":str}  (ZERO-GUI instant volume/media control — always prefer over clicking taskbar icons!) \
+     - {\"action\":\"open_folder\",\"name\":\"desktop\"|\"downloads\"|\"documents\"|\"pictures\",\"reason\":str}  (ZERO-GUI instant folder open via Explorer!) \
      - {\"action\":\"browser_list_tabs\",\"profile\":str,\"reason\":str}  (when BROWSER_BRIDGE is connected: lists real Chrome tabs/URLs instantly with 0 OCR!) \
      - {\"action\":\"browser_navigate\",\"url\":str,\"new_tab\":bool,\"profile\":str,\"reason\":str}  (navigates active/new tab inside the connected Chrome profile!) \
      - {\"action\":\"browser_click\",\"ref\":str,\"text\":str,\"selector\":str,\"profile\":str,\"reason\":str}  (clicks exact DOM element by ref from browser_read_page e.g. 'e14', or fallback selector/text — ZERO coordinate error!) \
@@ -416,14 +418,52 @@ async fn call_grounder_model(
     Err(format!("{model} returned no valid action JSON"))
 }
 
-/// Runs the dedicated `gemini-4-hydrogen` (with automatic fallback) computer-use loop.
-/// Supports per-task cancellation via `cancel_flag` and live progress updates via `progress`.
+fn check_expect_windows(expect: &Value, window_titles: &[String]) -> Result<(), String> {
+    if let Some(needle) = expect.get("windowTitleContains").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+        let nl = needle.to_lowercase();
+        if !window_titles.iter().any(|t| t.to_lowercase().contains(&nl)) {
+            return Err(format!("No open window title contains '{needle}'."));
+        }
+    }
+    Ok(())
+}
+
+async fn verify_expect(expect: &Value) -> Result<(), String> {
+    let titles: Vec<String> = windows_api::list_windows().into_iter().map(|w| w.title).collect();
+    check_expect_windows(expect, &titles)?;
+
+    let need_url = expect.get("urlContains").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+    let need_dom = expect.get("domContains").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty());
+    if (need_url.is_some() || need_dom.is_some()) && !browser_bridge::connected_profiles().is_empty() {
+        if let Ok(resp) = browser_bridge::send_command(None, "read_page", json!({})).await {
+            let res = resp.get("result").unwrap_or(&resp);
+            if let Some(u) = need_url {
+                let cur_url = res.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                if !cur_url.to_lowercase().contains(&u.to_lowercase()) {
+                    return Err(format!("Active tab URL '{cur_url}' does not contain '{u}'."));
+                }
+            }
+            if let Some(d) = need_dom {
+                let cur_text = res.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                if !cur_text.to_lowercase().contains(&d.to_lowercase()) {
+                    return Err(format!("Active tab text does not contain '{d}'."));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Runs the dedicated computer-use loop.
+/// Supports per-task cancellation via `cancel_flag`, optional postcondition verification via `expect`,
+/// and live progress updates via `progress`.
 pub async fn run_computer_task(
     shared: &Arc<SharedState>,
     live_stream: Option<&capture::LiveScreenStream>,
     recorder: &session_recorder::SessionRecorder,
     goal: &str,
     max_steps_arg: Option<usize>,
+    expect: Option<Value>,
     cancel_flag: Option<Arc<AtomicBool>>,
     progress: Option<Arc<Mutex<TaskProgress>>>,
 ) -> Value {
@@ -496,6 +536,7 @@ pub async fn run_computer_task(
 
     let max_steps = max_steps_arg.unwrap_or(DEFAULT_MAX_STEPS).clamp(1, 60);
     let mut history: Vec<String> = Vec::new();
+    let mut expect_rejected = false;
     let mut last_click_px: Option<(i32, i32, i64, i64)> = None;
     let mut last_toggle_click: Option<EffectiveToggleClick> = None;
     let mut spawned_clicks: Vec<SpawnedShortcut> = Vec::new();
@@ -701,6 +742,17 @@ pub async fn run_computer_task(
         match kind.as_str() {
             "done" => {
                 let summary = action.get("summary").and_then(|v| v.as_str()).unwrap_or("Done").to_string();
+                if let Some(ref exp) = expect {
+                    if !expect_rejected {
+                        if let Err(reason_err) = verify_expect(exp).await {
+                            expect_rejected = true;
+                            shared.log("warn", format!("CU[{step}] expect check failed: {reason_err}"));
+                            recorder.record_event("cu.expect_failed", json!({ "step": step, "reason": reason_err, "expect": exp }));
+                            history.push(format!("step {step}: DONE_REJECTED_BY_VERIFIER — {reason_err} Fix it before calling done."));
+                            continue;
+                        }
+                    }
+                }
                 shared.log("ok", format!("ComputerAgent done ({step} steps): {summary}"));
                 recorder.record_event("cu.done", json!({ "steps": step, "summary": summary }));
                 let res = json!({ "ok": true, "summary": summary, "steps": step });
@@ -1284,6 +1336,52 @@ pub async fn run_computer_task(
                     }
                 }
             }
+            "media_key" => {
+                let raw_key = action.get("key").and_then(|v| v.as_str()).unwrap_or("").trim().to_lowercase();
+                let mapped = match raw_key.as_str() {
+                    "mute" | "volmute" => Some("mute"),
+                    "volup" | "volume_up" | "up" => Some("volup"),
+                    "voldown" | "volume_down" | "down" => Some("voldown"),
+                    "playpause" | "play" | "pause" => Some("playpause"),
+                    "next" => Some("media_next"),
+                    "prev" | "previous" => Some("media_prev"),
+                    _ => None,
+                };
+                let steps = action.get("steps").and_then(|v| v.as_u64()).unwrap_or(1).clamp(1, 10);
+                if let Some(name) = mapped {
+                    if let Some(vk) = input::vk_from_name(name) {
+                        for _ in 0..steps {
+                            let _ = input::press_vk(shared, vk);
+                            tokio::time::sleep(Duration::from_millis(40)).await;
+                        }
+                        history.push(format!("step {step}: media_key({name} x{steps}) — {reason}"));
+                    } else {
+                        history.push(format!("step {step}: media_key('{raw_key}') unsupported"));
+                    }
+                } else {
+                    history.push(format!("step {step}: media_key('{raw_key}') unsupported"));
+                }
+            }
+            "open_folder" => {
+                let name = action.get("name").and_then(|v| v.as_str()).unwrap_or("").trim().to_lowercase();
+                let target = std::env::var_os("USERPROFILE").and_then(|p| {
+                    let base = std::path::PathBuf::from(p);
+                    match name.as_str() {
+                        "desktop" => Some(base.join("Desktop")),
+                        "downloads" => Some(base.join("Downloads")),
+                        "documents" => Some(base.join("Documents")),
+                        "pictures" => Some(base.join("Pictures")),
+                        _ => None,
+                    }
+                });
+                if let Some(dir) = target {
+                    let _ = std::process::Command::new("explorer.exe").arg(&dir).spawn();
+                    tokio::time::sleep(Duration::from_millis(600)).await;
+                    history.push(format!("step {step}: open_folder({name}) — {reason}"));
+                } else {
+                    history.push(format!("step {step}: open_folder('{name}') not in allowlist (desktop/downloads/documents/pictures)"));
+                }
+            }
             "wait" => {
                 let ms = action.get("ms").and_then(|v| v.as_u64()).unwrap_or(600).clamp(150, 3000);
                 tokio::time::sleep(Duration::from_millis(ms)).await;
@@ -1367,5 +1465,13 @@ mod tests {
         let hk = vec!["ctrl".to_string(), "shift".to_string(), "o".to_string()];
         assert!(is_blocked_hotkey(&hk, "Click the Ask Gemini button"));
         assert!(!is_blocked_hotkey(&hk, "Open Chrome bookmark manager"));
+    }
+
+    #[test]
+    fn expect_verifier_checks_window_titles() {
+        let titles = vec!["Aashiq Banaya Aapne - YouTube - Google Chrome".to_string()];
+        assert!(check_expect_windows(&json!({"windowTitleContains": "youtube"}), &titles).is_ok());
+        assert!(check_expect_windows(&json!({"windowTitleContains": "notepad"}), &titles).is_err());
+        assert!(check_expect_windows(&json!({}), &titles).is_ok());
     }
 }

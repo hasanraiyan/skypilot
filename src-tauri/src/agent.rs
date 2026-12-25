@@ -110,6 +110,8 @@ pub struct LiveSessionManager {
     bg_tasks: Arc<Mutex<BgTaskMap>>,
     next_task_id: Arc<AtomicUsize>,
     active_bg_tasks: Arc<AtomicUsize>,
+    /// Compact rolling memory of last 3 completed tasks (carried forward across context compaction!).
+    recent_tasks: Arc<Mutex<Vec<String>>>,
 }
 
 impl LiveSessionManager {
@@ -120,6 +122,7 @@ impl LiveSessionManager {
             bg_tasks: Arc::new(Mutex::new(HashMap::new())),
             next_task_id: Arc::new(AtomicUsize::new(1)),
             active_bg_tasks: Arc::new(AtomicUsize::new(0)),
+            recent_tasks: Arc::new(Mutex::new(Vec::new())),
         })
     }
 
@@ -1018,6 +1021,21 @@ async fn run_persistent_loop(
                 user_turn_since_reply = true;
                 suppressing_repeat = false;
                 let ok = res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                let brief = res
+                    .get("summary")
+                    .or_else(|| res.get("error"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .chars()
+                    .take(110)
+                    .collect::<String>();
+                if let Ok(mut rt) = manager.recent_tasks.lock() {
+                    rt.push(format!("{tid} ({}): {brief}", if ok { "ok" } else { "fail" }));
+                    if rt.len() > 3 {
+                        let drop_n = rt.len() - 3;
+                        rt.drain(0..drop_n);
+                    }
+                }
                 let active_win = active_window_summary();
                 let note = format!(
                     "[BACKGROUND TASK {tid} {}] active=\"{active_win}\" result={res}\nInspect the attached fresh screenshot to decide the NEXT single small step, or confirm done if the user's goal is now visibly achieved.",
@@ -1400,6 +1418,7 @@ async fn run_persistent_loop(
                                     .and_then(|v| v.as_u64())
                                     .map(|n| n as usize)
                                     .or(Some(10));
+                                let expect = args.get("expect").cloned();
                                 let tid = format!("task_{}", manager.next_task_id.fetch_add(1, Ordering::SeqCst));
                                 let cancel_flag = Arc::new(AtomicBool::new(false));
                                 let prog = Arc::new(Mutex::new(computer_agent::TaskProgress {
@@ -1428,6 +1447,7 @@ async fn run_persistent_loop(
                                         &rec_bg,
                                         &goal_bg,
                                         max_steps,
+                                        expect,
                                         Some(cancel_flag),
                                         Some(prog),
                                     )
@@ -1894,6 +1914,15 @@ async fn run_persistent_loop(
                             recorder.record_event("session.compacted", json!({ "promptTokens": last_prompt_tokens }));
                             if let Ok(mut g) = manager.resumption_handle.lock() {
                                 *g = None;
+                            }
+                            // Carry forward a tiny 3-line summary so the fresh WebSocket stays continuous at ~3.5k tokens!
+                            if let Ok(rt) = manager.recent_tasks.lock() {
+                                if !rt.is_empty() {
+                                    pending_prompts.push(format!(
+                                        "[Session memory after compaction — do NOT reply aloud, just remember:] Recent tasks: {}",
+                                        rt.join(" | ")
+                                    ));
+                                }
                             }
                             outcome = LoopOutcome::RetryableDrop("Context compaction".to_string());
                             break;
