@@ -56,7 +56,7 @@ fn system_prompt() -> &'static str {
      3. If a browser/app window is small/partial (not maximized), maximize it with set_window_state(hwnd, maximize) early so buttons and search boxes are large and easy to hit. \
      4. Look closely at the ACTUAL screenshot pixels — never assume an icon/button doesn't exist. Do NOT click on an already-playing video (that pauses it). \
      5. For desktop/file icons, always use clicks:2 in a single click action. \
-     6. After launching an app (e.g. Win+R then type with submit:true, or double-clicking a desktop icon), wait ~1000ms for the window to appear before clicking or switching windows. \
+     6. After launching an app (e.g. Win+R then type with submit:true, or double-clicking a desktop icon), wait ~1000ms for the window to appear before clicking or switching windows. If a step reports NEW_WINDOW_OPENED=... or ACTIVE_WINDOW already matches the app you were asked to open/double-click, return done IMMEDIATELY — NEVER double-click the same desktop shortcut again! \
      7. Use exact browser shortcuts (ctrl+l = address bar, ctrl+t = new tab, ctrl+shift+n = incognito). NEVER press ctrl+shift+o (that opens Bookmarks!). If the target website or search results are already visible in the screenshot or ACTIVE_WINDOW, DO NOT open a new tab or search again — click the video/result thumbnail directly. \
      8. After typing a URL or search query with submit:true, DO NOT re-type it or re-click the search box while the page is loading. If an autocomplete dropdown covers search results, press escape once (or click neutral empty space). When results are visible, click the large LEFT thumbnail image directly. \
      9. Verify the result in the NEXT screenshot before returning done. \
@@ -204,6 +204,15 @@ fn compact_windows_text() -> String {
         })
         .collect::<Vec<_>>()
         .join(" | ")
+}
+
+fn action_signature(action: &Value) -> Value {
+    let mut sig = action.clone();
+    if let Some(obj) = sig.as_object_mut() {
+        obj.remove("reason");
+        obj.remove("wait_ms");
+    }
+    sig
 }
 
 fn norm_to_px(nx: i64, ny: i64, sw: u32, sh: u32) -> (i32, i32) {
@@ -515,15 +524,12 @@ pub async fn run_computer_task(
         let kind = action.get("action").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
         let reason = action.get("reason").and_then(|v| v.as_str()).unwrap_or("");
         if kind != "done" && kind != "fail" && kind != "wait" {
-            // Strip variable "reason" text so LoopGuard catches identical actions reliably.
-            let mut action_sig = action.clone();
-            if let Some(obj) = action_sig.as_object_mut() {
-                obj.remove("reason");
-            }
+            // Strip variable metadata ("reason", "wait_ms") so LoopGuard catches identical actions reliably.
+            let action_sig = action_signature(&action);
             if let Some(warn) = loop_breaker.check_and_record(&kind, &action_sig) {
                 shared.log("warn", format!("CU[{step}] loop blocked: {kind}"));
                 recorder.record_event("cu.loop_blocked", json!({ "step": step, "action": action }));
-                history.push(format!("step {step}: BLOCKED — {warn} Do NOT press the same key/hotkey again; use focus_window(hwnd) to switch open apps, or Win+R to launch apps."));
+                history.push(format!("step {step}: BLOCKED — {warn} Do NOT repeat this action; return done if the app/window is already open, use focus_window(hwnd) to switch open apps, or try a different approach."));
                 continue;
             }
         }
@@ -596,19 +602,27 @@ pub async fn run_computer_task(
                     return json!({ "ok": false, "error": e, "steps": step });
                 }
                 last_click_px = Some((px, py, nx, ny));
-                let settle_ms = if let Some(ms) = ai_wait_ms {
+                let (settle_ms, spawned) = if let Some(ms) = ai_wait_ms {
                     tokio::time::sleep(Duration::from_millis(ms)).await;
-                    ms
+                    let win = if clicks >= 2 {
+                        wait_for_new_window(&before_hwnds, 150).await
+                    } else {
+                        None
+                    };
+                    (ms, win)
                 } else if clicks >= 2 {
                     let t0 = Instant::now();
-                    let _ = wait_for_new_window(&before_hwnds, 2200).await;
-                    t0.elapsed().as_millis() as u64
+                    let win = wait_for_new_window(&before_hwnds, 2200).await;
+                    (t0.elapsed().as_millis() as u64, win)
                 } else {
                     tokio::time::sleep(Duration::from_millis(320)).await;
-                    320
+                    (320, None)
                 };
                 let (fb, _new_seq) = record_action_feedback(recorder, step, &kind, settle_ms, stream, &pre_thumb, pre_seq);
-                history.push(format!("step {step}: click({nx},{ny},{button},clicks={clicks}) [red crosshair on current screenshot] — {reason}{fb}"));
+                let spawn_note = spawned
+                    .map(|s| format!(" NEW_WINDOW_OPENED=\"{s}\" (do NOT double-click again!)"))
+                    .unwrap_or_default();
+                history.push(format!("step {step}: click({nx},{ny},{button},clicks={clicks}) [red crosshair on current screenshot]{spawn_note} — {reason}{fb}"));
             }
             "drag" => {
                 let nx1 = action.get("x1").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -917,13 +931,15 @@ pub async fn run_computer_task(
                         let t0 = Instant::now();
                         let spawned = if let Some(ms) = ai_wait_ms {
                             tokio::time::sleep(Duration::from_millis(ms)).await;
-                            None
+                            wait_for_new_window(&before_hwnds, 150).await
                         } else {
                             wait_for_new_window(&before_hwnds, 2500).await
                         };
                         let settle_ms = t0.elapsed().as_millis() as u64;
                         let (fb, _new_seq) = record_action_feedback(recorder, step, &kind, settle_ms, stream, &pre_thumb, pre_seq);
-                        let spawn_note = spawned.map(|s| format!(" spawned=\"{s}\"")).unwrap_or_default();
+                        let spawn_note = spawned
+                            .map(|s| format!(" NEW_WINDOW_OPENED=\"{s}\""))
+                            .unwrap_or_default();
                         history.push(format!("step {step}: launch_app({app_name}){spawn_note} — {reason}{fb}"));
                     }
                     Err(e) => {
@@ -972,5 +988,16 @@ mod tests {
         assert_eq!(norm_to_px(500, 500, 1920, 1200), (960, 600));
         assert_eq!(norm_to_px(0, 0, 1920, 1200), (0, 0));
         assert_eq!(norm_to_px(1000, 1000, 1920, 1200), (1919, 1199));
+    }
+
+    #[test]
+    fn loop_guard_ignores_reason_and_wait_ms() {
+        let mut guard = loop_guard::LoopGuard::new();
+        let s1 = action_signature(&json!({"action":"click","x":30,"y":718,"button":"left","clicks":2,"reason":"open chrome"}));
+        let s2 = action_signature(&json!({"action":"click","x":30,"y":718,"button":"left","clicks":2,"wait_ms":1500,"reason":"open chrome again"}));
+        let s3 = action_signature(&json!({"action":"click","x":30,"y":718,"button":"left","clicks":2,"reason":"third time"}));
+        assert!(guard.check_and_record("click", &s1).is_none());
+        assert!(guard.check_and_record("click", &s2).is_none());
+        assert!(guard.check_and_record("click", &s3).is_some());
     }
 }

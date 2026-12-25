@@ -64,7 +64,7 @@ pub fn all_tools() -> Vec<ToolEntry> {
             declaration: || {
                 json!({
                     "name": "run_computer_task",
-                    "description": "Runs ONE small, focused visual computer-control step in the background (e.g. 'Open the Raiyan - Chrome shortcut', 'Focus address bar, go to youtube.com', 'Search for Aashiq Banaya Aapne and press Enter', 'Click the first video thumbnail'). ONLY ONE computer-use task can run at a time. Returns immediately with a `taskId` — when it finishes, you are auto-notified with a fresh screenshot so you can inspect the screen and decide the next single step.",
+                    "description": "Runs ONE small, focused visual computer-control step in the background (e.g. 'Ensure Chrome is open', 'Focus address bar, go to youtube.com', 'Search for Aashiq Banaya Aapne and press Enter', 'Click the first video thumbnail'). Always check ui.active/ui.open first: if an app like Chrome is already open, do NOT ask to double-click its desktop shortcut again — focus it or navigate directly. ONLY ONE computer-use task can run at a time. Returns immediately with a `taskId` — when it finishes, you are auto-notified with a fresh screenshot so you can inspect the screen and decide the next single step.",
                     "parameters": {
                         "type": "OBJECT",
                         "properties": {
