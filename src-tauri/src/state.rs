@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 const MAX_LOG_ENTRIES: usize = 40;
 
@@ -115,6 +115,17 @@ impl SharedState {
     pub fn set_app_handle(&self, handle: AppHandle) {
         if let Ok(mut inner) = self.inner.lock() {
             inner.app_handle = Some(handle);
+        }
+    }
+
+    /// Temporarily makes the floating pill window click-through so AI clicks at top-center
+    /// pass straight through to the app behind it (Chrome tabs, YouTube headers, titlebars).
+    pub fn set_pill_click_through(&self, ignore: bool) {
+        let handle = self.inner.lock().ok().and_then(|g| g.app_handle.clone());
+        if let Some(app) = handle {
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.set_ignore_cursor_events(ignore);
+            }
         }
     }
 

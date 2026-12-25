@@ -565,6 +565,14 @@ pub fn click_at_ex(
         (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP)
     };
     let count = clicks.clamp(1, 3);
+    struct PillPassThrough<'a>(&'a SharedState);
+    impl<'a> Drop for PillPassThrough<'a> {
+        fn drop(&mut self) {
+            self.0.set_pill_click_through(false);
+        }
+    }
+    state.set_pill_click_through(true);
+    let _pass_guard = PillPassThrough(state);
     for i in 0..count {
         if !state.is_active() {
             return Err("Cancelled: session is not active.".to_string());
@@ -617,6 +625,14 @@ pub fn drag_mouse(
         return Err("Cancelled: session is not active.".to_string());
     }
     let (vx, vy, vw, vh) = virtual_screen_metrics();
+    struct PillPassThrough<'a>(&'a SharedState);
+    impl<'a> Drop for PillPassThrough<'a> {
+        fn drop(&mut self) {
+            self.0.set_pill_click_through(false);
+        }
+    }
+    state.set_pill_click_through(true);
+    let _pass_guard = PillPassThrough(state);
     state
         .injecting_input
         .store(true, std::sync::atomic::Ordering::SeqCst);
