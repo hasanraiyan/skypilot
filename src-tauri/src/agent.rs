@@ -1020,6 +1020,7 @@ async fn run_persistent_loop(
     let mut active_task_turn_seq: u64 = 0;
     let mut pending_task_notifies: std::collections::VecDeque<(String, Value)> = std::collections::VecDeque::new();
     let mut notify_flush_tick = tokio::time::interval(Duration::from_millis(120));
+    let mut pending_compact = false;
     let mut idle_tick = tokio::time::interval(Duration::from_secs(5));
     let mut outcome = LoopOutcome::CleanExit;
 
@@ -1122,9 +1123,37 @@ async fn run_persistent_loop(
             }
         }
 
+        // Trigger deferred context compaction ONLY after the speaker finishes draining audio,
+        // no background task is running, and no queued notifications are pending.
+        if pending_compact
+            && !speaking
+            && active_bg_tasks.load(Ordering::SeqCst) == 0
+            && !user_hearing
+            && pending_task_notifies.is_empty()
+        {
+            shared.log(
+                "info",
+                format!("Context compaction triggered (in={last_prompt_tokens} tokens) — refreshing session"),
+            );
+            recorder.record_event("session.compacted", json!({ "promptTokens": last_prompt_tokens }));
+            if let Ok(mut g) = manager.resumption_handle.lock() {
+                *g = None;
+            }
+            if let Ok(rt) = manager.recent_tasks.lock() {
+                if !rt.is_empty() {
+                    pending_prompts.push(format!(
+                        "[Session memory after compaction — do NOT reply aloud, just remember:] Recent tasks: {}",
+                        rt.join(" | ")
+                    ));
+                }
+            }
+            outcome = LoopOutcome::RetryableDrop("Context compaction".to_string());
+            break;
+        }
+
         tokio::select! {
-            // Wake every 120ms when a notification is waiting for AI speech to end.
-            _ = notify_flush_tick.tick(), if !pending_task_notifies.is_empty() => {}
+            // Wake every 120ms when a notification or compaction is waiting for AI speech to end.
+            _ = notify_flush_tick.tick(), if !pending_task_notifies.is_empty() || pending_compact => {}
 
             // Async background computer_agent completion notifier — queued if AI is still speaking!
             Some((tid, res)) = task_done_rx.recv() => {
@@ -1325,8 +1354,9 @@ async fn run_persistent_loop(
                     shared.log("ok", format!("Persistent Gemini Live ready ({model_id}, on-demand vision ON)"));
                     shared.emit_fx(json!({ "type": "session_glow", "on": true }));
                     for queued in pending_prompts.drain(..) {
+                        let is_memory_seed = queued.starts_with("[Session memory after compaction");
                         let mut parts = vec![json!({ "text": queued })];
-                        if live_screen {
+                        if live_screen && !is_memory_seed {
                             if let Some((img_part, seq, thumb)) = capture_masked_screenshot_part(
                                 &live_stream,
                                 &recorder,
@@ -1341,7 +1371,7 @@ async fn run_persistent_loop(
                         let msg = json!({
                             "clientContent": {
                                 "turns": [{ "role": "user", "parts": parts }],
-                                "turnComplete": true
+                                "turnComplete": !is_memory_seed
                             }
                         });
                         let _ = write.send(Message::Text(msg.to_string())).await;
@@ -1907,11 +1937,13 @@ async fn run_persistent_loop(
                     }
                     if let Some(tx) = sc.pointer("/outputTranscription/text").and_then(|v| v.as_str()) {
                         turn_transcript.push_str(tx);
-                        // Last-line anti-repeat guard: suppress duplicate spoken turn with no new user input.
+                        // Last-line anti-repeat guard: only check during the opening portion of a turn
+                        // so we never abruptly chop audio mid-sentence after playback is underway.
                         if !user_turn_since_reply && !suppressing_repeat {
                             let norm_now = normalize_transcript(&turn_transcript);
                             if let Some((ref prev_norm, prev_at)) = last_spoken {
                                 if !norm_now.is_empty()
+                                    && norm_now.len() <= 48
                                     && prev_at.elapsed() <= REPEAT_SUPPRESS_WINDOW
                                     && transcript_is_repeat(prev_norm, &norm_now)
                                 {
@@ -1971,31 +2003,10 @@ async fn run_persistent_loop(
                         }
                         user_turn_since_reply = false;
                         suppressing_repeat = false;
-                        // Automatic context compaction: prevent 40k-token image bloat by rolling over
-                        // to a fresh lightweight WebSocket when idle after crossing 26k input tokens.
-                        if last_prompt_tokens >= 26_000
-                            && active_bg_tasks.load(Ordering::SeqCst) == 0
-                            && !user_hearing
-                        {
-                            shared.log(
-                                "info",
-                                format!("Context compaction triggered (in={last_prompt_tokens} tokens) — refreshing session"),
-                            );
-                            recorder.record_event("session.compacted", json!({ "promptTokens": last_prompt_tokens }));
-                            if let Ok(mut g) = manager.resumption_handle.lock() {
-                                *g = None;
-                            }
-                            // Carry forward a tiny 3-line summary so the fresh WebSocket stays continuous at ~3.5k tokens!
-                            if let Ok(rt) = manager.recent_tasks.lock() {
-                                if !rt.is_empty() {
-                                    pending_prompts.push(format!(
-                                        "[Session memory after compaction — do NOT reply aloud, just remember:] Recent tasks: {}",
-                                        rt.join(" | ")
-                                    ));
-                                }
-                            }
-                            outcome = LoopOutcome::RetryableDrop("Context compaction".to_string());
-                            break;
+                        // Defer automatic context compaction until the speaker finishes draining audio
+                        // so the last 1-2s of the AI's reply are never chopped off by `p.clear()`.
+                        if last_prompt_tokens >= 26_000 {
+                            pending_compact = true;
                         }
                     }
                 }
