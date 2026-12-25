@@ -108,19 +108,35 @@ async function handleCommand(cmd, msg) {
       func: () => {
         const isVisible = (el) => {
           const r = el.getBoundingClientRect();
-          return r.width > 6 && r.height > 6 && getComputedStyle(el).visibility !== "hidden";
+          return r.width > 6 && r.height > 6 && getComputedStyle(el).visibility !== "hidden" && r.bottom > 0 && r.right > 0;
         };
+        const refMap = {};
+        window.__skypilotRefs = refMap;
         const controls = [];
-        const nodes = document.querySelectorAll("button, a, input, textarea, [role='button'], [contenteditable='true']");
+        const nodes = document.querySelectorAll(
+          "button, a, input, textarea, select, [role='button'], [role='link'], [role='tab'], [contenteditable='true'], ytd-video-renderer a#video-title"
+        );
+        let nextId = 1;
         for (const el of nodes) {
-          if (controls.length >= 25) break;
+          if (controls.length >= 40) break;
           if (!isVisible(el)) continue;
-          const label = (el.innerText || el.getAttribute("aria-label") || el.getAttribute("placeholder") || "").trim().replace(/\s+/g, " ").slice(0, 48);
+          const label = (
+            el.innerText ||
+            el.getAttribute("aria-label") ||
+            el.getAttribute("title") ||
+            el.getAttribute("placeholder") ||
+            ""
+          )
+            .trim()
+            .replace(/\s+/g, " ")
+            .slice(0, 56);
           if (!label && el.tagName !== "INPUT" && el.tagName !== "TEXTAREA") continue;
+          const ref = `e${nextId++}`;
+          refMap[ref] = el;
           controls.push({
+            ref,
             tag: el.tagName.toLowerCase(),
             text: label,
-            id: el.id || undefined,
           });
         }
         const text = (document.body?.innerText || "").replace(/\s+/g, " ").trim().slice(0, 900);
@@ -132,34 +148,41 @@ async function handleCommand(cmd, msg) {
 
   if (cmd === "click") {
     const tab = await getActiveTab();
+    const ref = String(msg.ref || "").trim();
     const targetText = String(msg.text || "").trim().toLowerCase();
     const selector = String(msg.selector || "").trim();
     const [{ result }] = await chrome.scripting.executeScript({
       target: { tabId: tab.id },
-      args: [targetText, selector],
-      func: (t, sel) => {
+      args: [ref, targetText, selector],
+      func: (refId, t, sel) => {
         const isVisible = (el) => {
           const r = el.getBoundingClientRect();
           return r.width > 4 && r.height > 4 && getComputedStyle(el).visibility !== "hidden";
         };
         let match = null;
-        if (sel) {
+        if (refId && window.__skypilotRefs && window.__skypilotRefs[refId]) {
+          const el = window.__skypilotRefs[refId];
+          if (el.isConnected && isVisible(el)) match = el;
+        }
+        if (!match && sel) {
           const el = document.querySelector(sel);
           if (el && isVisible(el)) match = el;
         }
         if (!match && t) {
+          const cleanT = t.replace(/\.{2,}$/, "").trim();
           const nodes = [...document.querySelectorAll("button, a, [role='button'], [role='menuitem'], ytd-video-renderer a#video-title, [aria-label]")];
           match = nodes.find((el) => {
             if (!isVisible(el)) return false;
             const hay = `${el.innerText || ""} ${el.getAttribute("aria-label") || ""} ${el.getAttribute("title") || ""}`.toLowerCase();
-            return hay.includes(t);
+            return cleanT && hay.includes(cleanT);
           });
         }
-        if (!match) return { clicked: false, error: "Element not found" };
+        if (!match) return { clicked: false, error: "Element not found (run browser_read_page to get fresh refs)" };
         match.scrollIntoView({ behavior: "instant", block: "center" });
         match.click();
         return {
           clicked: true,
+          ref: refId || undefined,
           tag: match.tagName.toLowerCase(),
           text: (match.innerText || match.getAttribute("aria-label") || "").trim().slice(0, 60),
         };
@@ -170,14 +193,20 @@ async function handleCommand(cmd, msg) {
 
   if (cmd === "type") {
     const tab = await getActiveTab();
+    const ref = String(msg.ref || "").trim();
     const text = String(msg.text || "");
     const selector = String(msg.selector || "").trim();
     const submit = Boolean(msg.submit);
     const [{ result }] = await chrome.scripting.executeScript({
       target: { tabId: tab.id },
-      args: [text, selector, submit],
-      func: (val, sel, doSubmit) => {
-        let el = sel ? document.querySelector(sel) : null;
+      args: [ref, text, selector, submit],
+      func: (refId, val, sel, doSubmit) => {
+        let el = null;
+        if (refId && window.__skypilotRefs && window.__skypilotRefs[refId]) {
+          const candidate = window.__skypilotRefs[refId];
+          if (candidate.isConnected) el = candidate;
+        }
+        if (!el && sel) el = document.querySelector(sel);
         if (!el) {
           const ae = document.activeElement;
           if (ae && (ae.tagName === "INPUT" || ae.tagName === "TEXTAREA" || ae.isContentEditable)) {
@@ -206,7 +235,7 @@ async function handleCommand(cmd, msg) {
             try { el.form.requestSubmit(); } catch {}
           }
         }
-        return { typed: true, tag: el.tagName.toLowerCase(), submitted: doSubmit };
+        return { typed: true, ref: refId || undefined, tag: el.tagName.toLowerCase(), submitted: doSubmit };
       },
     });
     return result;

@@ -49,9 +49,9 @@ fn system_prompt() -> &'static str {
      - {\"action\":\"launch_app\",\"name\":str,\"reason\":str}  (launches allowlisted apps: chrome, msedge, notepad, calc, mspaint, explorer, code, spotify) \
      - {\"action\":\"browser_list_tabs\",\"profile\":str,\"reason\":str}  (when BROWSER_BRIDGE is connected: lists real Chrome tabs/URLs instantly with 0 OCR!) \
      - {\"action\":\"browser_navigate\",\"url\":str,\"new_tab\":bool,\"profile\":str,\"reason\":str}  (navigates active/new tab inside the connected Chrome profile!) \
-     - {\"action\":\"browser_click\",\"text\":str,\"selector\":str,\"profile\":str,\"reason\":str}  (clicks exact DOM button/link/thumbnail inside Chrome with ZERO coordinate error — prefer this over pixel click when BROWSER_BRIDGE is connected!) \
-     - {\"action\":\"browser_type\",\"selector\":str,\"text\":str,\"submit\":bool,\"profile\":str,\"reason\":str}  (types into active/matching DOM input/textarea/contenteditable and optionally presses Enter!) \
-     - {\"action\":\"browser_read_page\",\"profile\":str,\"reason\":str}  (reads URL, title, visible controls & text from the active Chrome tab instantly!) \
+     - {\"action\":\"browser_click\",\"ref\":str,\"text\":str,\"selector\":str,\"profile\":str,\"reason\":str}  (clicks exact DOM element by ref from browser_read_page e.g. 'e14', or fallback selector/text — ZERO coordinate error!) \
+     - {\"action\":\"browser_type\",\"ref\":str,\"selector\":str,\"text\":str,\"submit\":bool,\"profile\":str,\"reason\":str}  (types into DOM element by ref/selector/activeElement and optionally presses Enter!) \
+     - {\"action\":\"browser_read_page\",\"profile\":str,\"reason\":str}  (returns URL, title, numbered controls with stable ref IDs e1/e2/e3..., & text from the active Chrome tab instantly!) \
      - {\"action\":\"wait\",\"ms\":int,\"reason\":str} \
      - {\"action\":\"done\",\"summary\":str} \
      - {\"action\":\"fail\",\"summary\":str} \
@@ -542,15 +542,23 @@ pub async fn run_computer_task(
             tokio::time::sleep(Duration::from_millis(300)).await;
             continue;
         };
-        // Visual closed-loop feedback: draw a red crosshair at the PREVIOUS click right on
-        // the fresh frame so the model literally SEES if its last click missed by 20-30px!
+        let windows_info = compact_windows_text();
+        let (uia_info, uia_targets) = compact_uia_info(sw, sh);
+        // Visual closed-loop feedback + Set-of-Marks (SoM):
+        // Draw red crosshair at PREVIOUS click, or crisp numbered blue UIA badges when idle on native apps.
         let model_b64 = if let Some((lpx, lpy, _, _)) = last_click_px {
             overlay::annotate_jpeg_b64(&safe_b64, sw, sh, overlay::ActionMarker::Click { x: lpx, y: lpy })
+        } else if uia_targets.len() >= 2 && browser_bridge::connected_profiles().is_empty() {
+            let marks: Vec<(usize, i32, i32)> = uia_targets
+                .iter()
+                .enumerate()
+                .take(12)
+                .map(|(i, t)| (i, t.cx_px, t.cy_px))
+                .collect();
+            overlay::draw_som_badges_jpeg_b64(&safe_b64, sw, sh, &marks)
         } else {
             safe_b64.clone()
         };
-        let windows_info = compact_windows_text();
-        let (uia_info, uia_targets) = compact_uia_info(sw, sh);
 
         recorder.record_frame(
             &format!("cu_s{step}_in"),
@@ -1195,6 +1203,7 @@ pub async fn run_computer_task(
                     "browser_click" => (
                         "click",
                         json!({
+                            "ref": action.get("ref").and_then(|v| v.as_str()).unwrap_or(""),
                             "text": action.get("text").and_then(|v| v.as_str()).unwrap_or(""),
                             "selector": action.get("selector").and_then(|v| v.as_str()).unwrap_or(""),
                         }),
@@ -1214,6 +1223,7 @@ pub async fn run_computer_task(
                         (
                             "type",
                             json!({
+                                "ref": action.get("ref").and_then(|v| v.as_str()).unwrap_or(""),
                                 "selector": action.get("selector").and_then(|v| v.as_str()).unwrap_or(""),
                                 "text": text,
                                 "submit": action.get("submit").and_then(|v| v.as_bool()).unwrap_or(false),

@@ -119,6 +119,104 @@ pub fn draw_coord_grid_jpeg_b64(b64: &str) -> String {
     }
 }
 
+/// Set-of-Marks (SoM): overlays crisp numbered badges (`0`, `1`, `2`...) directly on the
+/// in-memory JPEG sent to the vision model so it can classify controls by index (`invoke_element`)
+/// instead of guessing raw coordinates.
+pub fn draw_som_badges_jpeg_b64(
+    b64: &str,
+    screen_w: u32,
+    screen_h: u32,
+    marks: &[(usize, i32, i32)],
+) -> String {
+    if screen_w == 0 || screen_h == 0 || marks.is_empty() {
+        return b64.to_string();
+    }
+    let Ok(bytes) = B64.decode(b64) else {
+        return b64.to_string();
+    };
+    let Ok(dyn_img) = image::load_from_memory(&bytes) else {
+        return b64.to_string();
+    };
+    let mut img = dyn_img.to_rgba8();
+    let (iw, ih) = img.dimensions();
+    if iw == 0 || ih == 0 {
+        return b64.to_string();
+    }
+    let scale_x = iw as f32 / screen_w as f32;
+    let scale_y = ih as f32 / screen_h as f32;
+    let white = Rgba([255, 255, 255, 255]);
+    let blue = Rgba([29, 78, 216, 255]);
+
+    for &(idx, px, py) in marks.iter().take(12) {
+        let cx = (px as f32 * scale_x).round() as i32;
+        let cy = (py as f32 * scale_y).round() as i32;
+        let label = idx.to_string();
+        let w = (label.len() as i32) * 6 + 6;
+        let h = 11;
+        let x0 = (cx - w / 2).clamp(0, (iw as i32).saturating_sub(w + 1));
+        let y0 = (cy - h / 2).clamp(0, (ih as i32).saturating_sub(h + 1));
+
+        for dy in -1..=h {
+            for dx in -1..=w {
+                let is_border = dy == -1 || dy == h || dx == -1 || dx == w;
+                let x = x0 + dx;
+                let y = y0 + dy;
+                if x >= 0 && y >= 0 && (x as u32) < iw && (y as u32) < ih {
+                    img.put_pixel(x as u32, y as u32, if is_border { white } else { blue });
+                }
+            }
+        }
+        for (di, ch) in label.chars().enumerate() {
+            if let Some(d) = ch.to_digit(10) {
+                draw_digit_4x7(&mut img, x0 + 3 + (di as i32) * 6, y0 + 2, d as usize, white);
+            }
+        }
+    }
+
+    let rgb = image::DynamicImage::ImageRgba8(img).to_rgb8();
+    let mut out = Vec::with_capacity(bytes.len() + 2048);
+    let mut enc = JpegEncoder::new_with_quality(&mut out, 74);
+    if enc
+        .encode(rgb.as_raw(), rgb.width(), rgb.height(), image::ExtendedColorType::Rgb8)
+        .is_ok()
+    {
+        B64.encode(&out)
+    } else {
+        b64.to_string()
+    }
+}
+
+fn draw_digit_4x7(img: &mut image::RgbaImage, x0: i32, y0: i32, digit: usize, color: Rgba<u8>) {
+    // Minimal 4x7 bitmap font for 0..=9 (each row is a 4-bit mask).
+    const FONT: [[u8; 7]; 10] = [
+        [0b0110, 0b1001, 0b1001, 0b1001, 0b1001, 0b1001, 0b0110], // 0
+        [0b0010, 0b0110, 0b0010, 0b0010, 0b0010, 0b0010, 0b0111], // 1
+        [0b0110, 0b1001, 0b0001, 0b0010, 0b0100, 0b1000, 0b1111], // 2
+        [0b1110, 0b0001, 0b0001, 0b0110, 0b0001, 0b0001, 0b1110], // 3
+        [0b0010, 0b0110, 0b1010, 0b1111, 0b0010, 0b0010, 0b0010], // 4
+        [0b1111, 0b1000, 0b1110, 0b0001, 0b0001, 0b1001, 0b0110], // 5
+        [0b0110, 0b1000, 0b1110, 0b1001, 0b1001, 0b1001, 0b0110], // 6
+        [0b1111, 0b0001, 0b0010, 0b0100, 0b0100, 0b0100, 0b0100], // 7
+        [0b0110, 0b1001, 0b1001, 0b0110, 0b1001, 0b1001, 0b0110], // 8
+        [0b0110, 0b1001, 0b1001, 0b0111, 0b0001, 0b0010, 0b1100], // 9
+    ];
+    if digit >= 10 {
+        return;
+    }
+    let (iw, ih) = img.dimensions();
+    for (ry, bits) in FONT[digit].iter().enumerate() {
+        for rx in 0..4u8 {
+            if (bits >> (3 - rx)) & 1 == 1 {
+                let x = x0 + rx as i32;
+                let y = y0 + ry as i32;
+                if x >= 0 && y >= 0 && (x as u32) < iw && (y as u32) < ih {
+                    img.put_pixel(x as u32, y as u32, color);
+                }
+            }
+        }
+    }
+}
+
 #[allow(dead_code)]
 fn blend_px(img: &mut image::RgbaImage, x: i32, y: i32, rgb: [u8; 3], alpha: f32) {
     let w = img.width() as i32;

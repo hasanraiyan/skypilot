@@ -955,6 +955,7 @@ async fn run_persistent_loop(
     let mut suppressing_repeat = false;
     let mut user_hearing = false;
     let mut last_activity = Instant::now();
+    let mut last_prompt_tokens: u64 = 0;
     let mut idle_tick = tokio::time::interval(Duration::from_secs(5));
     let mut outcome = LoopOutcome::CleanExit;
 
@@ -1245,6 +1246,7 @@ async fn run_persistent_loop(
                     let total_tok = usage.get("totalTokenCount").and_then(|v| v.as_u64()).unwrap_or(0);
                     let think_tok = usage.get("thoughtsTokenCount").and_then(|v| v.as_u64()).unwrap_or(0);
                     if total_tok > 0 {
+                        last_prompt_tokens = prompt_tok;
                         let summary = format!(
                             "tokens: in={prompt_tok} out={resp_tok} think={think_tok} total={total_tok}"
                         );
@@ -1822,6 +1824,23 @@ async fn run_persistent_loop(
                         }
                         user_turn_since_reply = false;
                         suppressing_repeat = false;
+                        // Automatic context compaction: prevent 40k-token image bloat by rolling over
+                        // to a fresh lightweight WebSocket when idle after crossing 26k input tokens.
+                        if last_prompt_tokens >= 26_000
+                            && active_bg_tasks.load(Ordering::SeqCst) == 0
+                            && !user_hearing
+                        {
+                            shared.log(
+                                "info",
+                                format!("Context compaction triggered (in={last_prompt_tokens} tokens) — refreshing session"),
+                            );
+                            recorder.record_event("session.compacted", json!({ "promptTokens": last_prompt_tokens }));
+                            if let Ok(mut g) = manager.resumption_handle.lock() {
+                                *g = None;
+                            }
+                            outcome = LoopOutcome::RetryableDrop("Context compaction".to_string());
+                            break;
+                        }
                     }
                 }
             }
