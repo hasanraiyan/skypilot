@@ -17,9 +17,9 @@ pub struct TaskProgress {
 }
 
 const MODEL_CHAIN: &[&str] = &[
-    "gemini-3-flash-preview",
-    "gemini-3.5-flash-lite",
     "gemini-2.5-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3-flash-preview",
     "gemini-3.1-flash-lite",
     "gemini-4-hydrogen",
     "gemini-4-helium",
@@ -483,7 +483,7 @@ pub async fn run_computer_task(
         return res;
     };
     let client = match reqwest::Client::builder()
-        .timeout(Duration::from_secs(18))
+        .timeout(Duration::from_secs(9))
         .build()
     {
         Ok(c) => c,

@@ -956,6 +956,8 @@ async fn run_persistent_loop(
     let mut user_hearing = false;
     let mut last_activity = Instant::now();
     let mut last_prompt_tokens: u64 = 0;
+    let mut user_turn_seq: u64 = 0;
+    let mut active_task_turn_seq: u64 = 0;
     let mut idle_tick = tokio::time::interval(Duration::from_secs(5));
     let mut outcome = LoopOutcome::CleanExit;
 
@@ -996,6 +998,22 @@ async fn run_persistent_loop(
             // Async background computer_agent completion notifier — wakes gemini-4-live immediately
             // WITH a fresh post-task screenshot + active window context so Live can plan the next micro-step!
             Some((tid, res)) = task_done_rx.recv() => {
+                // Suppress stale cancelled task notifications if a newer task already took over.
+                let was_cancelled = res.get("error").and_then(|v| v.as_str()) == Some("Cancelled.");
+                let another_running = bg_tasks
+                    .lock()
+                    .ok()
+                    .map(|map| {
+                        map.iter().any(|(k, (f, p))| {
+                            k != &tid
+                                && !f.load(Ordering::SeqCst)
+                                && p.lock().map(|g| g.status == "running").unwrap_or(false)
+                        })
+                    })
+                    .unwrap_or(false);
+                if was_cancelled && another_running {
+                    continue;
+                }
                 last_activity = Instant::now();
                 user_turn_since_reply = true;
                 suppressing_repeat = false;
@@ -1042,6 +1060,7 @@ async fn run_persistent_loop(
                         }
                         audio::VadEvent::SpeechEnded => {
                             user_hearing = false;
+                            user_turn_seq += 1;
                             shared.set_activity(AgentActivity::Idle);
                             last_activity = Instant::now();
                             user_turn_since_reply = true;
@@ -1100,6 +1119,7 @@ async fn run_persistent_loop(
                             pending_prompts.push(text);
                         } else {
                             user_turn_since_reply = true;
+                            user_turn_seq += 1;
                             suppressing_repeat = false;
                             tool_state.loop_guard.reset();
                             // Attach 1 fresh JPEG snapshot atomically inside the user's message (no background streaming!).
@@ -1317,14 +1337,49 @@ async fn run_persistent_loop(
                                         }),
                                         None,
                                     )
-                                } else if active_bg_tasks.load(Ordering::SeqCst) > 0 {
-                                // Enforce strictly ONE active computer-use task at a time!
+                                } else if {
+                                    // Check if another task is still actively running (ignore already-cancelled ones).
+                                    let running_id = bg_tasks
+                                        .lock()
+                                        .ok()
+                                        .and_then(|map| {
+                                            map.iter()
+                                                .find(|(_, (f, p))| {
+                                                    !f.load(Ordering::SeqCst)
+                                                        && p.lock().map(|g| g.status == "running").unwrap_or(false)
+                                                })
+                                                .map(|(k, _)| k.clone())
+                                        });
+                                    if let Some(ref active_id) = running_id {
+                                        if user_turn_seq > active_task_turn_seq {
+                                            // User sent a NEW command — auto-cancel stale task and proceed immediately!
+                                            if let Ok(map) = bg_tasks.lock() {
+                                                if let Some((f, p)) = map.get(active_id) {
+                                                    f.store(true, Ordering::SeqCst);
+                                                    if let Ok(mut g) = p.lock() {
+                                                        g.status = "cancelled".to_string();
+                                                    }
+                                                }
+                                            }
+                                            shared.log("info", format!("Auto-cancelled stale task {active_id} for new user command"));
+                                            recorder.record_event("cu.auto_cancelled", json!({ "taskId": active_id, "reason": "new_user_turn" }));
+                                            false
+                                        } else {
+                                            true
+                                        }
+                                    } else {
+                                        false
+                                    }
+                                } {
                                     let active_id = bg_tasks
                                         .lock()
                                         .ok()
                                         .and_then(|map| {
                                             map.iter()
-                                                .find(|(_, (_, p))| p.lock().map(|g| g.status == "running").unwrap_or(false))
+                                                .find(|(_, (f, p))| {
+                                                    !f.load(Ordering::SeqCst)
+                                                        && p.lock().map(|g| g.status == "running").unwrap_or(false)
+                                                })
                                                 .map(|(k, _)| k.clone())
                                         })
                                         .unwrap_or_else(|| "unknown".to_string());
@@ -1337,6 +1392,7 @@ async fn run_persistent_loop(
                                         None,
                                     )
                                 } else {
+                                active_task_turn_seq = user_turn_seq;
                                 let goal = args.get("goal").and_then(|v| v.as_str()).unwrap_or("").to_string();
                                 // Default to focused micro-steps (10) so Live stays in full control as planner.
                                 let max_steps = args
