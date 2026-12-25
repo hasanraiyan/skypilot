@@ -579,6 +579,35 @@
           } else {
             aiCursor.classList.remove("visible");
           }
+        } else if (p.type === "cursor") {
+          if (!aiActive) return;
+          const nx = Math.max(0, Math.min(1000, Number(p.x ?? 500)));
+          const ny = Math.max(0, Math.min(1000, Number(p.y ?? 500)));
+          const px = (nx / 1000) * window.innerWidth;
+          const py = (ny / 1000) * window.innerHeight;
+          const dx = px - curX;
+          if (cursorRaf) {
+            cancelAnimationFrame(cursorRaf);
+            cursorRaf = null;
+          }
+          curX = px;
+          curY = py;
+          targetX = px;
+          targetY = py;
+          const desiredAngle = Math.max(-22, Math.min(22, dx * 0.14));
+          curAngle += (desiredAngle - curAngle) * 0.35;
+          aiCursor.classList.add("visible");
+          aiCursor.style.transform = `translate3d(${curX - 4}px, ${curY - 3}px, 0) rotate(${curAngle.toFixed(1)}deg)`;
+          const now = performance.now();
+          if (now - lastTrailTime > 32 && Math.abs(dx) > 6) {
+            lastTrailTime = now;
+            const dot = document.createElement("div");
+            dot.className = "cursor-trail-dot";
+            dot.style.left = `${curX.toFixed(1)}px`;
+            dot.style.top = `${curY.toFixed(1)}px`;
+            fxLayer.appendChild(dot);
+            setTimeout(() => dot.remove(), 420);
+          }
         } else if (p.type === "click") {
           const cx = p.x ?? 500;
           const cy = p.y ?? 500;

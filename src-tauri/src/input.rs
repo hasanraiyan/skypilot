@@ -95,6 +95,17 @@ pub fn primary_screen_size() -> (u32, u32) {
     }
 }
 
+pub fn get_cursor_pos() -> Option<(i32, i32)> {
+    let mut pt = POINT::default();
+    unsafe {
+        if GetCursorPos(&mut pt).is_ok() {
+            Some((pt.x, pt.y))
+        } else {
+            None
+        }
+    }
+}
+
 const CF_UNICODETEXT: u32 = 13;
 
 fn send_single(input: INPUT) -> Result<(), String> {

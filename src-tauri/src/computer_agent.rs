@@ -419,7 +419,7 @@ async fn call_grounder_model(
 /// Runs the dedicated `gemini-4-hydrogen` (with automatic fallback) computer-use loop.
 /// Supports per-task cancellation via `cancel_flag` and live progress updates via `progress`.
 pub async fn run_computer_task(
-    shared: &SharedState,
+    shared: &Arc<SharedState>,
     live_stream: Option<&capture::LiveScreenStream>,
     recorder: &session_recorder::SessionRecorder,
     goal: &str,
@@ -502,16 +502,47 @@ pub async fn run_computer_task(
     let mut cooldowns: HashMap<&'static str, Instant> = HashMap::new();
     let mut loop_breaker = loop_guard::LoopGuard::new();
 
-    struct FxActiveGuard<'a>(&'a SharedState);
+    struct FxActiveGuard<'a> {
+        shared: &'a SharedState,
+        stop_tracker: Arc<AtomicBool>,
+    }
     impl<'a> Drop for FxActiveGuard<'a> {
         fn drop(&mut self) {
+            self.stop_tracker.store(true, Ordering::SeqCst);
             input::restore_system_cursor();
-            self.0.emit_fx(json!({ "type": "active", "on": false }));
+            self.shared.emit_fx(json!({ "type": "active", "on": false }));
         }
     }
     input::hide_system_cursor();
     shared.emit_fx(json!({ "type": "active", "on": true }));
-    let _fx_guard = FxActiveGuard(shared);
+    let stop_tracker = Arc::new(AtomicBool::new(false));
+    {
+        let stop_bg = Arc::clone(&stop_tracker);
+        let shared_bg = Arc::clone(shared);
+        std::thread::spawn(move || {
+            let mut last = (-1i32, -1i32);
+            while !stop_bg.load(Ordering::SeqCst) {
+                let (sw, sh) = input::primary_screen_size();
+                if let Some((px, py)) = input::get_cursor_pos() {
+                    if (px, py) != last && sw > 0 && sh > 0 {
+                        last = (px, py);
+                        let nx = ((px as f64 / sw.saturating_sub(1).max(1) as f64) * 1000.0).round() as i64;
+                        let ny = ((py as f64 / sh.saturating_sub(1).max(1) as f64) * 1000.0).round() as i64;
+                        shared_bg.emit_fx(json!({
+                            "type": "cursor",
+                            "x": nx.clamp(0, 1000),
+                            "y": ny.clamp(0, 1000),
+                        }));
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(16));
+            }
+        });
+    }
+    let _fx_guard = FxActiveGuard {
+        shared,
+        stop_tracker,
+    };
 
     shared.log("ok", format!("ComputerAgent start: {goal}"));
     recorder.record_event("cu.start", json!({ "goal": goal, "maxSteps": max_steps, "model": MODEL_CHAIN[0] }));
