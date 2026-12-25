@@ -79,6 +79,7 @@ fn stop_session(ctx: State<'_, AppCtx>) -> StateSnapshot {
     ctx.live.stop();
     input::restore_system_cursor();
     ctx.shared.emit_fx(serde_json::json!({ "type": "active", "on": false }));
+    ctx.shared.emit_fx(serde_json::json!({ "type": "session_glow", "on": false }));
     ctx.shared.emit_fx(serde_json::json!({ "type": "clear_annotations" }));
     ctx.shared
         .transition(SessionStatus::Stopped, Some("User clicked Stop".to_string()), Some(0.0));

@@ -262,6 +262,11 @@
       let cursorHideTimer = null;
       let lastTrailTime = 0;
       let aiActive = false;
+      let sessionGlow = false;
+
+      function syncGlow() {
+        glow.classList.toggle("active", sessionGlow || aiActive);
+      }
 
       function animateCursorTo(nx, ny, onArrive) {
         targetX = (Math.max(0, Math.min(1000, nx)) / 1000) * window.innerWidth;
@@ -566,9 +571,12 @@
 
       listen("skypilot://fx", (ev) => {
         const p = ev.payload || {};
-        if (p.type === "active") {
+        if (p.type === "session_glow") {
+          sessionGlow = Boolean(p.on);
+          syncGlow();
+        } else if (p.type === "active") {
           aiActive = Boolean(p.on);
-          glow.classList.toggle("active", aiActive);
+          syncGlow();
           if (cursorHideTimer) {
             clearTimeout(cursorHideTimer);
             cursorHideTimer = null;

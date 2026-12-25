@@ -1215,6 +1215,7 @@ async fn run_persistent_loop(
                         detail: format!("model={model_id} (event-driven JPEG vision, 0 background frames)"),
                     });
                     shared.log("ok", format!("Persistent Gemini Live ready ({model_id}, on-demand vision ON)"));
+                    shared.emit_fx(json!({ "type": "session_glow", "on": true }));
                     for queued in pending_prompts.drain(..) {
                         let mut parts = vec![json!({ "text": queued })];
                         if live_screen {
@@ -1848,6 +1849,9 @@ async fn run_persistent_loop(
     }
 
     let _ = mic_stop_tx.send(());
+    if matches!(outcome, LoopOutcome::CleanExit) {
+        shared.emit_fx(json!({ "type": "session_glow", "on": false }));
+    }
     recorder.record_event("session.end", json!({ "outcome": format!("{outcome:?}") }));
     if let Some(ref p) = player {
         p.clear();
