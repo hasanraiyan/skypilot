@@ -85,15 +85,34 @@ async fn wait_for_new_window(before_hwnds: &[isize], max_ms: u64) -> Option<Spaw
     None
 }
 
-fn find_spawned_shortcut<'a>(
-    spawned_clicks: &'a [(i64, i64, String)],
+struct SpawnedShortcut {
     nx: i64,
     ny: i64,
-) -> Option<&'a str> {
-    spawned_clicks
-        .iter()
-        .find(|(sx, sy, _)| (sx - nx).abs() <= 25 && (sy - ny).abs() <= 25)
-        .map(|(_, _, label)| label.as_str())
+    hwnd: isize,
+    label: String,
+    warned: bool,
+}
+
+fn find_active_spawned_shortcut<'a>(
+    spawned_clicks: &'a mut [SpawnedShortcut],
+    live_hwnds: &[isize],
+    nx: i64,
+    ny: i64,
+) -> Option<String> {
+    let entry = spawned_clicks
+        .iter_mut()
+        .find(|s| (s.nx - nx).abs() <= 25 && (s.ny - ny).abs() <= 25)?;
+    // If the window it opened was already closed, allow re-opening immediately.
+    if !live_hwnds.contains(&entry.hwnd) {
+        return None;
+    }
+    // 1-time safety intercept: block the first accidental repeat click while the window
+    // is still open; if the model deliberately retries after seeing the feedback, allow it.
+    if entry.warned {
+        return None;
+    }
+    entry.warned = true;
+    Some(entry.label.clone())
 }
 
 fn active_window_label() -> String {
@@ -410,7 +429,7 @@ pub async fn run_computer_task(
     let max_steps = max_steps_arg.unwrap_or(DEFAULT_MAX_STEPS).clamp(1, 60);
     let mut history: Vec<String> = Vec::new();
     let mut last_click_px: Option<(i32, i32, i64, i64)> = None;
-    let mut spawned_clicks: Vec<(i64, i64, String)> = Vec::new();
+    let mut spawned_clicks: Vec<SpawnedShortcut> = Vec::new();
     let mut cooldowns: HashMap<&'static str, Instant> = HashMap::new();
     let mut loop_breaker = loop_guard::LoopGuard::new();
 
@@ -605,12 +624,13 @@ pub async fn run_computer_task(
                 let ny = action.get("y").and_then(|v| v.as_i64()).unwrap_or(500);
                 let button = action.get("button").and_then(|v| v.as_str()).unwrap_or("left");
                 let clicks = action.get("clicks").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
-                // Harness guard: never double-click the same desktop shortcut again after it already opened a window.
-                if clicks >= 2 {
-                    if let Some(existing_label) = find_spawned_shortcut(&spawned_clicks, nx, ny) {
-                        shared.log("warn", format!("CU[{step}] harness blocked repeat shortcut click → already opened {existing_label}"));
+                // Harness guard: 1-time intercept on repeat double-click ONLY if the previously spawned window is still open.
+                if clicks >= 2 && !spawned_clicks.is_empty() {
+                    let live_hwnds: Vec<isize> = windows_api::list_windows().into_iter().map(|w| w.hwnd).collect();
+                    if let Some(existing_label) = find_active_spawned_shortcut(&mut spawned_clicks, &live_hwnds, nx, ny) {
+                        shared.log("warn", format!("CU[{step}] harness intercepted repeat shortcut click → already opened {existing_label}"));
                         recorder.record_event("cu.harness_blocked", json!({ "step": step, "reason": "shortcut_already_opened", "window": existing_label, "norm": [nx, ny] }));
-                        history.push(format!("step {step}: BLOCKED_BY_HARNESS — this shortcut already opened \"{existing_label}\". Return done if opening the app was the goal, or interact with the new window instead."));
+                        history.push(format!("step {step}: PAUSED_BY_HARNESS — this shortcut already opened \"{existing_label}\" (still open). Return done if opening it was the goal; retry only if you truly need a second window."));
                         continue;
                     }
                 }
@@ -661,7 +681,13 @@ pub async fn run_computer_task(
                     if !is_cancelled() {
                         let _ = windows_api::focus_window(swin.hwnd);
                     }
-                    spawned_clicks.push((nx, ny, swin.label.clone()));
+                    spawned_clicks.push(SpawnedShortcut {
+                        nx,
+                        ny,
+                        hwnd: swin.hwnd,
+                        label: swin.label.clone(),
+                        warned: false,
+                    });
                     format!(" NEW_WINDOW_OPENED=\"{}\" (auto-focused; do NOT double-click again!)", swin.label)
                 } else {
                     String::new()
@@ -1051,10 +1077,21 @@ mod tests {
     }
 
     #[test]
-    fn harness_blocks_repeat_double_click_on_spawned_shortcut() {
-        let spawned = vec![(30, 718, "New Tab - Google Chrome (hwnd=123)".to_string())];
-        assert!(find_spawned_shortcut(&spawned, 30, 718).is_some());
-        assert!(find_spawned_shortcut(&spawned, 42, 705).is_some());
-        assert!(find_spawned_shortcut(&spawned, 500, 500).is_none());
+    fn harness_intercepts_once_only_while_window_is_open() {
+        let mut spawned = vec![SpawnedShortcut {
+            nx: 30,
+            ny: 718,
+            hwnd: 123,
+            label: "New Tab - Google Chrome (hwnd=123)".to_string(),
+            warned: false,
+        }];
+        // Closed window -> never blocks.
+        assert!(find_active_spawned_shortcut(&mut spawned, &[], 30, 718).is_none());
+        // Open window -> intercepts first accidental repeat, then allows deliberate retry.
+        assert!(find_active_spawned_shortcut(&mut spawned, &[123], 42, 705).is_some());
+        assert!(find_active_spawned_shortcut(&mut spawned, &[123], 30, 718).is_none());
+        // Unrelated coordinate -> never blocks.
+        spawned[0].warned = false;
+        assert!(find_active_spawned_shortcut(&mut spawned, &[123], 500, 500).is_none());
     }
 }
