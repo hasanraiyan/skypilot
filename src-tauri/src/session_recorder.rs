@@ -160,6 +160,8 @@ impl SessionRecorder {
         if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
             let _ = writeln!(file, "{line}");
         }
+        // Stream every structured session event live to local OTLP/HTTP collector (if running).
+        crate::otlp::emit_event_span(kind, seq, &data);
     }
 
     /// Saves exact image bytes sent to Gemini under `frames/` and logs a linked `vision.sent` event.
