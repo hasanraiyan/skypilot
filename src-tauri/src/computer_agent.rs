@@ -116,6 +116,37 @@ fn find_active_spawned_shortcut<'a>(
     Some(entry.label.clone())
 }
 
+struct EffectiveToggleClick {
+    nx: i64,
+    ny: i64,
+    diff: f32,
+    warned: bool,
+}
+
+fn check_effective_toggle_click(
+    last: &mut Option<EffectiveToggleClick>,
+    nx: i64,
+    ny: i64,
+) -> Option<f32> {
+    let entry = last.as_mut()?;
+    if (entry.nx - nx).abs() > 25 || (entry.ny - ny).abs() > 25 {
+        return None;
+    }
+    if entry.warned {
+        return None;
+    }
+    entry.warned = true;
+    Some(entry.diff)
+}
+
+fn is_blocked_hotkey(keys: &[String], goal: &str) -> bool {
+    let lower: Vec<String> = keys.iter().map(|k| k.to_lowercase()).collect();
+    let is_ctrl_shift_o = lower.contains(&"ctrl".to_string())
+        && lower.contains(&"shift".to_string())
+        && lower.contains(&"o".to_string());
+    is_ctrl_shift_o && !goal.to_lowercase().contains("bookmark")
+}
+
 fn active_window_label() -> String {
     match windows_api::get_active_window() {
         Some(w) => {
@@ -455,6 +486,7 @@ pub async fn run_computer_task(
     let max_steps = max_steps_arg.unwrap_or(DEFAULT_MAX_STEPS).clamp(1, 60);
     let mut history: Vec<String> = Vec::new();
     let mut last_click_px: Option<(i32, i32, i64, i64)> = None;
+    let mut last_toggle_click: Option<EffectiveToggleClick> = None;
     let mut spawned_clicks: Vec<SpawnedShortcut> = Vec::new();
     let mut cooldowns: HashMap<&'static str, Instant> = HashMap::new();
     let mut loop_breaker = loop_guard::LoopGuard::new();
@@ -650,6 +682,15 @@ pub async fn run_computer_task(
                 let ny = action.get("y").and_then(|v| v.as_i64()).unwrap_or(500);
                 let button = action.get("button").and_then(|v| v.as_str()).unwrap_or("left");
                 let clicks = action.get("clicks").and_then(|v| v.as_u64()).unwrap_or(1) as u32;
+                // Harness guard: 1-time toggle intercept when a single click ALREADY changed the screen significantly.
+                if clicks == 1 {
+                    if let Some(prev_diff) = check_effective_toggle_click(&mut last_toggle_click, nx, ny) {
+                        shared.log("warn", format!("CU[{step}] harness paused repeat click on ({nx},{ny}) — previous click changed screen (diff={prev_diff:.1})"));
+                        recorder.record_event("cu.harness_blocked", json!({ "step": step, "reason": "toggle_already_changed", "diff": prev_diff, "norm": [nx, ny] }));
+                        history.push(format!("step {step}: PAUSED_BY_HARNESS — your previous click at ({nx},{ny}) ALREADY changed the screen (diff={prev_diff:.1}). Clicking again may toggle/close it! Inspect the screenshot carefully and return done if achieved, or retry only if you truly need a second click."));
+                        continue;
+                    }
+                }
                 // Harness guard: 1-time intercept on repeat double-click ONLY if the previously spawned window is still open.
                 if clicks >= 2 && !spawned_clicks.is_empty() {
                     let live_hwnds: Vec<isize> = windows_api::list_windows().into_iter().map(|w| w.hwnd).collect();
@@ -703,6 +744,18 @@ pub async fn run_computer_task(
                     (320, None)
                 };
                 let (fb, _new_seq) = record_action_feedback(recorder, step, &kind, settle_ms, stream, &pre_thumb, pre_seq);
+                if clicks == 1 {
+                    if let Some(post_frame) = stream.latest() {
+                        let d = vision_policy::thumbnail_diff(&pre_thumb, &post_frame.thumb);
+                        if d >= 2.5 {
+                            last_toggle_click = Some(EffectiveToggleClick { nx, ny, diff: d, warned: false });
+                        } else {
+                            last_toggle_click = None;
+                        }
+                    }
+                } else {
+                    last_toggle_click = None;
+                }
                 let spawn_note = if let Some(swin) = spawned {
                     if !is_cancelled() {
                         let _ = windows_api::focus_window(swin.hwnd);
@@ -874,6 +927,12 @@ pub async fn run_computer_task(
                     .and_then(|v| v.as_array())
                     .map(|a| a.iter().filter_map(|k| k.as_str().map(String::from)).collect())
                     .unwrap_or_default();
+                if is_blocked_hotkey(&keys, goal) {
+                    shared.log("warn", format!("CU[{step}] harness blocked hotkey {keys:?} (opens Bookmarks)"));
+                    recorder.record_event("cu.harness_blocked", json!({ "step": step, "reason": "blocked_hotkey", "keys": keys }));
+                    history.push(format!("step {step}: BLOCKED_BY_HARNESS — Ctrl+Shift+O opens Chrome Bookmarks, NOT the requested button. Click the actual UI element instead."));
+                    continue;
+                }
                 if let Err(e) = input::press_hotkey(shared, &keys) {
                     if !shared.is_active() {
                         return json!({ "ok": false, "error": e, "steps": step });
@@ -1182,5 +1241,17 @@ mod tests {
         // Unrelated coordinate -> never blocks.
         spawned[0].warned = false;
         assert!(find_active_spawned_shortcut(&mut spawned, &[123], 500, 500).is_none());
+    }
+
+    #[test]
+    fn toggle_guard_intercepts_once_and_blocks_ctrl_shift_o() {
+        let mut last = Some(EffectiveToggleClick { nx: 845, ny: 55, diff: 6.7, warned: false });
+        assert!(check_effective_toggle_click(&mut last, 840, 56).is_some());
+        // Deliberate retry allowed once warned.
+        assert!(check_effective_toggle_click(&mut last, 845, 55).is_none());
+        // Hotkey harness guard blocks Ctrl+Shift+O unless goal asks for bookmarks.
+        let hk = vec!["ctrl".to_string(), "shift".to_string(), "o".to_string()];
+        assert!(is_blocked_hotkey(&hk, "Click the Ask Gemini button"));
+        assert!(!is_blocked_hotkey(&hk, "Open Chrome bookmark manager"));
     }
 }
