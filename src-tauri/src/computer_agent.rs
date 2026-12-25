@@ -1,6 +1,6 @@
 use crate::{
-    capture, credentials, input, loop_guard, overlay, policy, privacy, recipes, session_recorder,
-    state::SharedState, uia, vision_policy, windows_api,
+    browser_bridge, capture, credentials, input, loop_guard, overlay, policy, privacy, recipes,
+    session_recorder, state::SharedState, uia, vision_policy, windows_api,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -47,6 +47,11 @@ fn system_prompt() -> &'static str {
      - {\"action\":\"read_window_text\",\"reason\":str}  (reads full text of the active window directly via UIA — instant & exact for emails/dialogs/articles!) \
      - {\"action\":\"open_url\",\"url\":str,\"reason\":str}  (opens any safe http/https URL directly in the default browser — much faster than typing in the address bar!) \
      - {\"action\":\"launch_app\",\"name\":str,\"reason\":str}  (launches allowlisted apps: chrome, msedge, notepad, calc, mspaint, explorer, code, spotify) \
+     - {\"action\":\"browser_list_tabs\",\"profile\":str,\"reason\":str}  (when BROWSER_BRIDGE is connected: lists real Chrome tabs/URLs instantly with 0 OCR!) \
+     - {\"action\":\"browser_navigate\",\"url\":str,\"new_tab\":bool,\"profile\":str,\"reason\":str}  (navigates active/new tab inside the connected Chrome profile!) \
+     - {\"action\":\"browser_click\",\"text\":str,\"selector\":str,\"profile\":str,\"reason\":str}  (clicks exact DOM button/link/thumbnail inside Chrome with ZERO coordinate error — prefer this over pixel click when BROWSER_BRIDGE is connected!) \
+     - {\"action\":\"browser_type\",\"selector\":str,\"text\":str,\"submit\":bool,\"profile\":str,\"reason\":str}  (types into active/matching DOM input/textarea/contenteditable and optionally presses Enter!) \
+     - {\"action\":\"browser_read_page\",\"profile\":str,\"reason\":str}  (reads URL, title, visible controls & text from the active Chrome tab instantly!) \
      - {\"action\":\"wait\",\"ms\":int,\"reason\":str} \
      - {\"action\":\"done\",\"summary\":str} \
      - {\"action\":\"fail\",\"summary\":str} \
@@ -346,13 +351,19 @@ async fn call_grounder_model(
     } else {
         format!("UI_CONTROLS: {uia_info}\n")
     };
+    let bridge_profiles = browser_bridge::connected_profiles();
+    let bridge_line = if bridge_profiles.is_empty() {
+        String::new()
+    } else {
+        format!("BROWSER_BRIDGE: connected=[{}] (prefer browser_* DOM actions for Chrome!)\n", bridge_profiles.join(", "))
+    };
     let user_text = if user_ctx.is_empty() {
         format!(
-            "GOAL: {goal}\nACTIVE_WINDOW: {active_now}\nOPEN_WINDOWS: {windows_info}\n{uia_line}RECENT_STEPS:\n{hist_text}\nPick the single best next action JSON."
+            "GOAL: {goal}\nACTIVE_WINDOW: {active_now}\nOPEN_WINDOWS: {windows_info}\n{bridge_line}{uia_line}RECENT_STEPS:\n{hist_text}\nPick the single best next action JSON."
         )
     } else {
         format!(
-            "USER_PREFERENCES: {user_ctx}\nGOAL: {goal}\nACTIVE_WINDOW: {active_now}\nOPEN_WINDOWS: {windows_info}\n{uia_line}RECENT_STEPS:\n{hist_text}\nPick the single best next action JSON."
+            "USER_PREFERENCES: {user_ctx}\nGOAL: {goal}\nACTIVE_WINDOW: {active_now}\nOPEN_WINDOWS: {windows_info}\n{bridge_line}{uia_line}RECENT_STEPS:\n{hist_text}\nPick the single best next action JSON."
         )
     };
     let mut gen_cfg = json!({
@@ -1167,6 +1178,68 @@ pub async fn run_computer_task(
                     }
                     Err(e) => {
                         history.push(format!("step {step}: launch_app('{app_name}') failed ({e})"));
+                    }
+                }
+            }
+            "browser_list_tabs" | "browser_navigate" | "browser_click" | "browser_type" | "browser_read_page" => {
+                let profile = action.get("profile").and_then(|v| v.as_str());
+                let (cmd, params) = match kind.as_str() {
+                    "browser_list_tabs" => ("list_tabs", json!({})),
+                    "browser_navigate" => (
+                        "navigate",
+                        json!({
+                            "url": action.get("url").and_then(|v| v.as_str()).unwrap_or(""),
+                            "new_tab": action.get("new_tab").and_then(|v| v.as_bool()).unwrap_or(false),
+                        }),
+                    ),
+                    "browser_click" => (
+                        "click",
+                        json!({
+                            "text": action.get("text").and_then(|v| v.as_str()).unwrap_or(""),
+                            "selector": action.get("selector").and_then(|v| v.as_str()).unwrap_or(""),
+                        }),
+                    ),
+                    "browser_type" => {
+                        let text = action.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                        if crate::policy::is_unsafe_goal(text) {
+                            let res = json!({
+                                "ok": false,
+                                "blocked": true,
+                                "error": "Blocked by SkyPilot safety policy.",
+                                "steps": step
+                            });
+                            set_prog("failed", step, "blocked by policy".to_string(), Some(res.clone()));
+                            return res;
+                        }
+                        (
+                            "type",
+                            json!({
+                                "selector": action.get("selector").and_then(|v| v.as_str()).unwrap_or(""),
+                                "text": text,
+                                "submit": action.get("submit").and_then(|v| v.as_bool()).unwrap_or(false),
+                            }),
+                        )
+                    }
+                    _ => ("read_page", json!({})),
+                };
+                last_click_px = None;
+                match browser_bridge::send_command(profile, cmd, params).await {
+                    Ok(resp) => {
+                        let compact = resp
+                            .get("result")
+                            .unwrap_or(&resp)
+                            .to_string()
+                            .chars()
+                            .take(260)
+                            .collect::<String>();
+                        let settle_ms = ai_wait_ms.unwrap_or(if cmd == "navigate" { 1000 } else { 300 });
+                        tokio::time::sleep(Duration::from_millis(settle_ms)).await;
+                        let (fb, _new_seq) = record_action_feedback(recorder, step, &kind, settle_ms, stream, &pre_thumb, pre_seq);
+                        recorder.record_event("browser.bridge", json!({ "step": step, "cmd": cmd, "ok": resp.get("ok"), "profile": profile }));
+                        history.push(format!("step {step}: {kind} -> {compact}{fb}"));
+                    }
+                    Err(e) => {
+                        history.push(format!("step {step}: {kind} failed ({e}) — fall back to click/type/open_url"));
                     }
                 }
             }

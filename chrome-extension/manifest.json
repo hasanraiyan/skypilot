@@ -1,0 +1,15 @@
+{
+  "manifest_version": 3,
+  "name": "SkyPilot Bridge",
+  "version": "0.1.0",
+  "description": "Local-only bridge connecting this Chrome profile to SkyPilot desktop agent (ws://127.0.0.1:39420).",
+  "permissions": ["tabs", "activeTab", "scripting", "storage", "alarms"],
+  "host_permissions": ["<all_urls>"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "SkyPilot Bridge",
+    "default_popup": "popup.html"
+  }
+}

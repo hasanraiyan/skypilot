@@ -1,5 +1,6 @@
 mod agent;
 mod audio;
+mod browser_bridge;
 mod capture;
 mod computer_agent;
 mod credentials;
@@ -47,6 +48,11 @@ struct SmokeTestResult {
     capture: CaptureResult,
     verified: bool,
     verification_note: String,
+}
+
+#[tauri::command]
+fn get_browser_bridge_status() -> Vec<String> {
+    browser_bridge::connected_profiles()
 }
 
 #[tauri::command]
@@ -474,11 +480,14 @@ pub fn run() {
             }
 
             shared_for_setup.log("info", "SkyPilot ready (Medium Integrity / UIPI respected)");
+            browser_bridge::start_server();
+            shared_for_setup.log("info", "Chrome Extension bridge listening on ws://127.0.0.1:39420");
             input::force_restore_system_cursor();
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             get_state,
+            get_browser_bridge_status,
             start_session,
             pause_session,
             stop_session,
