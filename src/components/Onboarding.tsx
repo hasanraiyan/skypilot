@@ -13,8 +13,6 @@ interface OnboardingProps {
   }) => void;
 }
 
-const NAME_SUGGESTIONS = ["Friday", "Nova", "Jarvis", "SkyPilot"];
-
 export function Onboarding({
   hasKey,
   initialName,
@@ -59,7 +57,7 @@ export function Onboarding({
         setBusy(false);
       }
     } else if (!keySaved) {
-      setError("Paste your Gemini API key to continue.");
+      setError("Paste your API key.");
       return;
     }
     setStep(2);
@@ -87,42 +85,70 @@ export function Onboarding({
     }
   };
 
+  const titles: Record<1 | 2 | 3, string> = {
+    1: "API Key",
+    2: "Assistant Name",
+    3: "Orb Style",
+  };
+
   return (
-    <div className="panel oneui-panel onboarding-panel">
-      <div className="oneui-header" data-tauri-drag-region>
-        <div className="oneui-title-wrap">
-          <span className="oneui-title">
-            {step === 1 ? "Welcome" : `Meet ${displayName}`}
-          </span>
-          <span className="oneui-status-chip ok">Setup {step}/3</span>
+    <div className="onb-shell">
+      <div className="onb-top" data-tauri-drag-region>
+        <div className="onb-brand">
+          <div className="onb-brand-icon">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+              <path d="M21.4 2.6a1 1 0 0 0-1-.22L3.2 8.75a1 1 0 0 0-.04 1.87l7.17 2.87 2.87 7.17a1 1 0 0 0 1.87-.04l6.37-17.2a1 1 0 0 0-.04-.82Z" />
+            </svg>
+          </div>
+          <span className="onb-brand-name">Setup</span>
         </div>
-        <div className="onb-dots" aria-label={`Step ${step} of 3`}>
-          <span className={step === 1 ? "active" : step > 1 ? "done" : ""} />
-          <span className={step === 2 ? "active" : step > 2 ? "done" : ""} />
-          <span className={step === 3 ? "active" : ""} />
+        <div className="onb-progress" aria-label={`Step ${step} of 3`}>
+          <span className={step >= 1 ? "filled" : ""} />
+          <span className={step >= 2 ? "filled" : ""} />
+          <span className={step >= 3 ? "filled" : ""} />
         </div>
       </div>
 
-      <div className="oneui-body onb-body">
-        {error && <div className="error-box">{error}</div>}
+      <div className="onb-hero">
+        <h1 className="onb-title">{titles[step]}</h1>
+      </div>
+
+      <div className="onb-content">
+        {error && <div className="onb-error">{error}</div>}
 
         {step === 1 && (
-          <div className="oneui-group onb-card">
-            <div className="onb-heading">Connect Gemini API key</div>
-            <p className="onb-sub">
-              Your key stays locally in Windows Credential Manager and is never
-              shared or logged.
-            </p>
-            {keySaved && !apiKeyInput && (
-              <div className="oneui-verdict ok">API key saved and ready</div>
-            )}
+          <div className="onb-surface">
+            <div className="onb-field-head">
+              <label className="onb-field-label" htmlFor="onb-api-key">
+                Gemini
+              </label>
+              <button
+                type="button"
+                className="onb-inline-link"
+                onClick={handleOpenApiKeys}
+              >
+                Get API key
+                <svg
+                  width="12"
+                  height="12"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2.4"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                >
+                  <path d="M7 17 17 7" />
+                  <path d="M8 7h9v9" />
+                </svg>
+              </button>
+            </div>
             <input
-              className="oneui-field"
+              id="onb-api-key"
+              className="onb-input"
               type="password"
               autoFocus
-              placeholder={
-                keySaved ? "Paste a new key to replace…" : "Paste Gemini API key…"
-              }
+              placeholder={keySaved ? "Saved" : "Paste key"}
               value={apiKeyInput}
               onChange={(e) => {
                 setApiKeyInput(e.target.value);
@@ -132,131 +158,86 @@ export function Onboarding({
                 if (e.key === "Enter") void handleStep1Next();
               }}
             />
-            <button
-              type="button"
-              className="onb-link-btn"
-              onClick={handleOpenApiKeys}
-            >
-              <span>Get API key from Google AI Studio</span>
-              <svg
-                width="13"
-                height="13"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                strokeWidth="2.3"
-                strokeLinecap="round"
-                strokeLinejoin="round"
-              >
-                <path d="M7 17 17 7" />
-                <path d="M8 7h9v9" />
-              </svg>
-            </button>
+            <div className="onb-note">Stored locally</div>
           </div>
         )}
 
         {step === 2 && (
-          <div className="oneui-group onb-card">
-            <div className="onb-heading">Name your assistant</div>
-            <p className="onb-sub">
-              Pick any name you like — your assistant will remember it and use
-              it when talking with you.
-            </p>
+          <div className="onb-surface">
             <input
-              className="oneui-field"
+              id="onb-name"
+              className="onb-input"
               type="text"
               autoFocus
               maxLength={32}
-              placeholder="e.g. Friday"
+              placeholder="Friday"
               value={assistantName}
               onChange={(e) => setAssistantName(e.target.value)}
               onKeyDown={(e) => {
                 if (e.key === "Enter") setStep(3);
               }}
             />
-            <div className="onb-chips">
-              {NAME_SUGGESTIONS.map((name) => (
-                <button
-                  key={name}
-                  type="button"
-                  className={`onb-chip ${
-                    assistantName.trim().toLowerCase() === name.toLowerCase()
-                      ? "active"
-                      : ""
-                  }`}
-                  onClick={() => setAssistantName(name)}
-                >
-                  {name}
-                </button>
-              ))}
-            </div>
           </div>
         )}
 
         {step === 3 && (
-          <div className="oneui-group onb-card">
-            <div className="onb-heading">Choose your orb style</div>
-            <p className="onb-sub">
-              You can switch this anytime later in Settings.
-            </p>
-            <div className="onb-avatar-grid">
-              <button
-                type="button"
-                className={`onb-avatar-option ${avatarEnabled ? "selected" : ""}`}
-                onClick={() => setAvatarEnabled(true)}
-              >
-                <div className="onb-avatar-preview">
-                  <SkyPilotAvatar activity="idle" size={62} />
-                </div>
-                <span className="onb-avatar-title">Sakura</span>
-                <span className="onb-avatar-desc">
-                  Animated companion with voice lip-sync
-                </span>
-              </button>
+          <div className="onb-avatar-grid">
+            <button
+              type="button"
+              className={`onb-choice ${avatarEnabled ? "selected" : ""}`}
+              onClick={() => setAvatarEnabled(true)}
+            >
+              <span className="onb-check" aria-hidden="true">
+                {avatarEnabled ? "✓" : ""}
+              </span>
+              <div className="onb-orb-wrap">
+                <SkyPilotAvatar activity="idle" size={68} />
+              </div>
+              <span className="onb-choice-title">Sakura</span>
+            </button>
 
-              <button
-                type="button"
-                className={`onb-avatar-option ${!avatarEnabled ? "selected" : ""}`}
-                onClick={() => setAvatarEnabled(false)}
-              >
-                <div className="onb-avatar-preview minimal">
-                  <svg
-                    width="24"
-                    height="24"
-                    viewBox="0 0 24 24"
-                    fill="currentColor"
-                  >
-                    <path d="M21.4 2.6a1 1 0 0 0-1-.22L3.2 8.75a1 1 0 0 0-.04 1.87l7.17 2.87 2.87 7.17a1 1 0 0 0 1.87-.04l6.37-17.2a1 1 0 0 0-.04-.82Z" />
-                  </svg>
-                </div>
-                <span className="onb-avatar-title">None</span>
-                <span className="onb-avatar-desc">
-                  Classic minimal icon orb
-                </span>
-              </button>
-            </div>
+            <button
+              type="button"
+              className={`onb-choice ${!avatarEnabled ? "selected" : ""}`}
+              onClick={() => setAvatarEnabled(false)}
+            >
+              <span className="onb-check" aria-hidden="true">
+                {!avatarEnabled ? "✓" : ""}
+              </span>
+              <div className="onb-orb-wrap minimal">
+                <svg
+                  width="26"
+                  height="26"
+                  viewBox="0 0 24 24"
+                  fill="currentColor"
+                >
+                  <path d="M21.4 2.6a1 1 0 0 0-1-.22L3.2 8.75a1 1 0 0 0-.04 1.87l7.17 2.87 2.87 7.17a1 1 0 0 0 1.87-.04l6.37-17.2a1 1 0 0 0-.04-.82Z" />
+                </svg>
+              </div>
+              <span className="onb-choice-title">None</span>
+            </button>
           </div>
         )}
       </div>
 
-      <div className="onb-footer">
+      <div className="onb-actions">
         {step > 1 ? (
           <button
             type="button"
-            className="oneui-btn-ghost"
+            className="onb-btn-secondary"
             disabled={busy}
             onClick={() => setStep((s) => (s === 3 ? 2 : 1))}
           >
             Back
           </button>
         ) : (
-          <span className="oneui-hint">aistudio.google.com/api-keys</span>
+          <div />
         )}
 
         {step === 1 && (
           <button
             type="button"
-            className="oneui-btn-primary"
+            className="onb-btn-primary"
             disabled={busy}
             onClick={handleStep1Next}
           >
@@ -266,7 +247,7 @@ export function Onboarding({
         {step === 2 && (
           <button
             type="button"
-            className="oneui-btn-primary"
+            className="onb-btn-primary"
             onClick={() => setStep(3)}
           >
             Next
@@ -275,11 +256,11 @@ export function Onboarding({
         {step === 3 && (
           <button
             type="button"
-            className="oneui-btn-primary"
+            className="onb-btn-primary"
             disabled={busy}
             onClick={handleFinish}
           >
-            {busy ? "Finishing…" : `Start ${displayName}`}
+            {busy ? "Starting…" : "Done"}
           </button>
         )}
       </div>

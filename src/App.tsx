@@ -100,12 +100,27 @@ export default function App() {
   const AVATAR_PILL_H = 96;
   const CONFIRM_H = 212;
   const PANEL_H = 560;
+  const ONB_W = 420;
+  const ONB_H = 336;
 
-  const resizeForMode = useCallback(async (mode: "pill" | "confirm" | "panel", dockTop = false) => {
+  const resizeForMode = useCallback(async (mode: "pill" | "confirm" | "panel" | "onboarding", dockTop = false) => {
     try {
       const win = getCurrentWindow();
       const [pos, mon] = await Promise.all([win.outerPosition(), currentMonitor()]);
       const scale = mon?.scaleFactor || 1;
+
+      if (mode === "onboarding") {
+        await win.setSize(new LogicalSize(ONB_W, ONB_H));
+        if (mon) {
+          const physW = Math.round(ONB_W * scale);
+          const physH = Math.round(ONB_H * scale);
+          const x = mon.position.x + Math.round((mon.size.width - physW) / 2);
+          const y = mon.position.y + Math.round((mon.size.height - physH) / 2);
+          await win.setPosition(new PhysicalPosition(x, y));
+        }
+        return;
+      }
+
       const collapsedH = avatarEnabledRef.current ? AVATAR_PILL_H : PILL_H;
       const targetH = mode === "panel" ? PANEL_H : mode === "confirm" ? CONFIRM_H : collapsedH;
 
@@ -191,7 +206,7 @@ export default function App() {
         const onboarded = window.localStorage.getItem("skypilot.onboarded") === "true";
         if (!exists || !onboarded) {
           setShowOnboarding(true);
-          resizeForMode("panel", true);
+          resizeForMode("onboarding");
         } else {
           resizeForMode("pill", true);
         }
