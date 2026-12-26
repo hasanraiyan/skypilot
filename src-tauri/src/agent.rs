@@ -1190,8 +1190,9 @@ async fn run_persistent_loop(
                         }
                     }
                     let active_win = active_window_summary();
+                    let steps = res.get("steps").and_then(|v| v.as_u64()).unwrap_or(0);
                     let note = format!(
-                        "[BACKGROUND TASK {tid} {}] active=\"{active_win}\" result={res}\nInspect the attached fresh screenshot to decide the NEXT single small step, or confirm done if the user's goal is now visibly achieved.",
+                        "[BACKGROUND TASK {tid} {}] steps={steps} active=\"{active_win}\" result={res}\nInspect the attached fresh screenshot now and issue the single NEXT minimal step (or confirm done if visibly complete).",
                         if ok { "COMPLETED" } else { "FAILED" },
                     );
                     let mut parts = vec![json!({ "text": note })];
@@ -1662,12 +1663,13 @@ async fn run_persistent_loop(
                                 } else {
                                 active_task_turn_seq = user_turn_seq;
                                 let goal = args.get("goal").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                                // Default to focused micro-steps (10) so Live stays in full control as planner.
+                                // Harness-enforced tight micro-step budget (default 4, clamped 1..=6)
+                                // so Gemini Live stays in full control and inspects a fresh screenshot after each step.
                                 let max_steps = args
                                     .get("maxSteps")
                                     .and_then(|v| v.as_u64())
-                                    .map(|n| n as usize)
-                                    .or(Some(10));
+                                    .map(|n| (n as usize).clamp(1, 6))
+                                    .or(Some(4));
                                 let expect = args.get("expect").cloned();
                                 let tid = format!("task_{}", manager.next_task_id.fetch_add(1, Ordering::SeqCst));
                                 let cancel_flag = Arc::new(AtomicBool::new(false));

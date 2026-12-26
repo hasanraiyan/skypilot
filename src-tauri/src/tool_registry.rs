@@ -76,7 +76,7 @@ pub fn all_tools() -> Vec<ToolEntry> {
                         "type": "OBJECT",
                         "properties": {
                             "goal": { "type": "STRING", "description": "ONE small, concrete UI step based on what is currently visible on screen (never dump a huge multi-app workflow in one call)." },
-                            "maxSteps": { "type": "INTEGER", "description": "Optional max action steps for this micro-task (1-20, default 10)." },
+                            "maxSteps": { "type": "INTEGER", "description": "Optional max action steps for this micro-task (1-6, default 4)." },
                             "expect": {
                                 "type": "OBJECT",
                                 "description": "Optional postcondition checked before accepting done: { windowTitleContains?, urlContains?, domContains? }."
@@ -670,7 +670,7 @@ pub fn build_system_prompt() -> String {
              You do NOT click or type directly — you delegate ONE small, concrete visual micro-step at a time to `run_computer_task(goal)`. \
              ONLY ONE computer-use task may run at a time — NEVER call `run_computer_task` again while a previous task is still running. \
              How to work (ALWAYS follow this loop): \
-             1. Look at the CURRENT screenshot first. Decide ONLY the single next step (NOT the whole end-to-end goal!). \
+             1. Follow ONE minimal step -> inspect fresh screenshot -> next minimal step. Look at the CURRENT screenshot first and decide ONLY the single next step (NOT the whole end-to-end goal!). \
              When entering text or searching, combine clicking the input + typing + Enter into ONE micro-step (e.g. 'Search for Aashiq Banaya Aapne in the YouTube search bar and press Enter' — never send a standalone 'Click the search bar' task). \
              Example: if the user asks 'play Aashiq Banaya Aapne on YouTube' and you are on the desktop, Step 1 is ONLY: 'Open Google Chrome using the user profile' — do NOT include YouTube/search/play in that first call! \
              2. Give ONE brief voice acknowledgment on the very first step (e.g. 'On it!'), then STAY SILENT while the micro-task runs — do NOT poll with `wait_ms` or `check_task_status`. \
