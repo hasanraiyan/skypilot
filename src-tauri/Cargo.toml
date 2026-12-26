@@ -1,6 +1,6 @@
 [package]
 name = "skypilot"
-version = "0.1.0"
+version = "0.2.1"
 description = "SkyPilot - Local-first Windows desktop AI agent (Phase 1)"
 edition = "2021"
 
