@@ -98,6 +98,18 @@ export default function App() {
     reason: string;
   } | null>(null);
   const [alwaysAllowSession, setAlwaysAllowSession] = useState(false);
+  const [windowAnchor, setWindowAnchor] = useState<"top-center" | "bottom-right" | "custom">(() => {
+    const saved = window.localStorage.getItem("skypilot.windowAnchor");
+    if (saved === "bottom-right" || saved === "custom") return saved;
+    return "top-center";
+  });
+  const windowAnchorRef = useRef(windowAnchor);
+  windowAnchorRef.current = windowAnchor;
+  const showOnboardingRef = useRef(false);
+  showOnboardingRef.current = showOnboarding;
+  const isProgrammaticMoveRef = useRef(false);
+  const didDragRef = useRef(false);
+  const lastHeightRef = useRef<number>(96);
   const [error, setError] = useState<string | null>(null);
   const [hotkeyLabel, setHotkeyLabel] = useState("Ctrl+Shift+Space");
 
@@ -109,47 +121,137 @@ export default function App() {
   const ONB_W = 420;
   const ONB_H = 336;
 
-  const resizeForMode = useCallback(async (mode: "pill" | "confirm" | "panel" | "onboarding", dockTop = false) => {
-    try {
-      const win = getCurrentWindow();
-      const [pos, mon] = await Promise.all([win.outerPosition(), currentMonitor()]);
-      const scale = mon?.scaleFactor || 1;
+  const resizeForMode = useCallback(
+    async (
+      mode: "pill" | "confirm" | "panel" | "onboarding",
+      anchorOverride?: "top-center" | "bottom-right" | "custom",
+    ) => {
+      try {
+        const win = getCurrentWindow();
+        const [pos, mon] = await Promise.all([win.outerPosition(), currentMonitor()]);
+        const scale = mon?.scaleFactor || 1;
+        isProgrammaticMoveRef.current = true;
 
-      if (mode === "onboarding") {
-        await win.setSize(new LogicalSize(ONB_W, ONB_H));
-        if (mon) {
-          const physW = Math.round(ONB_W * scale);
-          const physH = Math.round(ONB_H * scale);
-          const x = mon.position.x + Math.round((mon.size.width - physW) / 2);
-          const y = mon.position.y + Math.round((mon.size.height - physH) / 2);
-          await win.setPosition(new PhysicalPosition(x, y));
+        if (mode === "onboarding") {
+          await win.setSize(new LogicalSize(ONB_W, ONB_H));
+          lastHeightRef.current = ONB_H;
+          if (mon) {
+            const physW = Math.round(ONB_W * scale);
+            const physH = Math.round(ONB_H * scale);
+            const x = mon.position.x + Math.round((mon.size.width - physW) / 2);
+            const y = mon.position.y + Math.round((mon.size.height - physH) / 2);
+            await win.setPosition(new PhysicalPosition(x, y));
+          }
+          window.setTimeout(() => {
+            isProgrammaticMoveRef.current = false;
+          }, 250);
+          return;
         }
-        return;
-      }
 
-      const collapsedH = avatarEnabledRef.current ? AVATAR_PILL_H : PILL_H;
-      const targetH = mode === "panel" ? PANEL_H : mode === "confirm" ? CONFIRM_H : collapsedH;
-
-      if (dockTop && mon) {
+        const collapsedH = avatarEnabledRef.current ? AVATAR_PILL_H : PILL_H;
+        const targetH = mode === "panel" ? PANEL_H : mode === "confirm" ? CONFIRM_H : collapsedH;
+        const prevH = lastHeightRef.current;
+        const anchor = anchorOverride ?? windowAnchorRef.current;
         const physW = Math.round(PILL_W * scale);
-        const x = mon.position.x + Math.round((mon.size.width - physW) / 2);
-        const y = mon.position.y + Math.round(12 * scale);
-        await win.setSize(new LogicalSize(PILL_W, targetH));
-        await win.setPosition(new PhysicalPosition(x, y));
-        return;
-      }
-
-      let newY = pos.y;
-      if (mon) {
-        const workBottom = mon.position.y + mon.size.height - Math.round(62 * scale);
         const physH = Math.round(targetH * scale);
-        newY = Math.max(mon.position.y + 8, Math.min(newY, workBottom - physH));
+
+        let newX = pos.x;
+        let newY = pos.y;
+
+        if (mon) {
+          const workBottom = mon.position.y + mon.size.height - Math.round(52 * scale);
+          if (anchor === "top-center") {
+            newX = mon.position.x + Math.round((mon.size.width - physW) / 2);
+            newY = mon.position.y + Math.round(12 * scale);
+          } else if (anchor === "bottom-right") {
+            newX = mon.position.x + mon.size.width - physW - Math.round(16 * scale);
+            newY = workBottom - physH;
+          } else {
+            // Restore saved custom coords when explicitly re-anchoring (e.g. startup).
+            if (anchorOverride === "custom") {
+              try {
+                const raw = window.localStorage.getItem("skypilot.windowPos");
+                if (raw) {
+                  const saved = JSON.parse(raw) as { x?: number; y?: number };
+                  if (typeof saved.x === "number" && typeof saved.y === "number") {
+                    newX = saved.x;
+                    newY = saved.y;
+                  }
+                }
+              } catch {
+                // Ignore invalid saved position
+              }
+            } else if (targetH !== prevH && pos.y > mon.position.y + mon.size.height * 0.45) {
+              // Anchor the bottom edge when near the bottom so panel grows upward cleanly.
+              const prevPhysH = Math.round(prevH * scale);
+              const bottomEdge = pos.y + prevPhysH;
+              newY = bottomEdge - physH;
+            }
+            const minX = mon.position.x + Math.round(8 * scale);
+            const maxX = mon.position.x + mon.size.width - physW - Math.round(8 * scale);
+            newX = Math.max(minX, Math.min(newX, maxX));
+            newY = Math.max(
+              mon.position.y + Math.round(8 * scale),
+              Math.min(newY, workBottom - physH),
+            );
+          }
+        }
+
+        lastHeightRef.current = targetH;
+        await win.setSize(new LogicalSize(PILL_W, targetH));
+        await win.setPosition(new PhysicalPosition(newX, newY));
+        window.setTimeout(() => {
+          isProgrammaticMoveRef.current = false;
+        }, 250);
+      } catch {
+        isProgrammaticMoveRef.current = false;
       }
-      await win.setSize(new LogicalSize(PILL_W, targetH));
-      await win.setPosition(new PhysicalPosition(pos.x, newY));
-    } catch {
-      // Ignore if window resize unavailable
+    },
+    [],
+  );
+
+  const applyAnchor = useCallback(
+    async (anchor: "top-center" | "bottom-right") => {
+      setWindowAnchor(anchor);
+      windowAnchorRef.current = anchor;
+      window.localStorage.setItem("skypilot.windowAnchor", anchor);
+      const mode = expandedRef.current ? "panel" : confirmReq ? "confirm" : "pill";
+      await resizeForMode(mode, anchor);
+    },
+    [confirmReq, resizeForMode],
+  );
+
+  const handlePillPointerDown = useCallback((e: React.PointerEvent<HTMLFormElement>) => {
+    const target = e.target as HTMLElement | null;
+    if (
+      !target ||
+      e.button !== 0 ||
+      target.closest("input, button, select, textarea, label, .dots")
+    ) {
+      return;
     }
+    const startX = e.clientX;
+    const startY = e.clientY;
+    didDragRef.current = false;
+
+    const cleanup = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", cleanup);
+      window.removeEventListener("pointercancel", cleanup);
+    };
+    const onMove = (me: PointerEvent) => {
+      if (Math.hypot(me.clientX - startX, me.clientY - startY) > 5) {
+        didDragRef.current = true;
+        cleanup();
+        void getCurrentWindow().startDragging();
+        window.setTimeout(() => {
+          didDragRef.current = false;
+        }, 250);
+      }
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", cleanup);
+    window.addEventListener("pointercancel", cleanup);
   }, []);
 
   const clearCollapseTimer = useCallback(() => {
@@ -214,11 +316,11 @@ export default function App() {
           setShowOnboarding(true);
           resizeForMode("onboarding");
         } else {
-          resizeForMode("pill", true);
+          resizeForMode("pill", windowAnchorRef.current);
         }
       })
       .catch(() => {
-        resizeForMode("pill", true);
+        resizeForMode("pill", windowAnchorRef.current);
       })
       .finally(() => setKeyChecked(true));
     invoke<string>("get_assistant_name")
@@ -252,7 +354,26 @@ export default function App() {
       }
     };
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+
+    // Persist user-dragged position (debounced), ignoring programmatic resize/onboarding moves.
+    let moveSaveTimer: number | null = null;
+    const unlistenMovedPromise = getCurrentWindow().onMoved((ev) => {
+      if (isProgrammaticMoveRef.current || showOnboardingRef.current) return;
+      const { x, y } = ev.payload;
+      if (moveSaveTimer !== null) window.clearTimeout(moveSaveTimer);
+      moveSaveTimer = window.setTimeout(() => {
+        window.localStorage.setItem("skypilot.windowPos", JSON.stringify({ x, y }));
+        window.localStorage.setItem("skypilot.windowAnchor", "custom");
+        setWindowAnchor("custom");
+        windowAnchorRef.current = "custom";
+      }, 200);
+    });
+
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      if (moveSaveTimer !== null) window.clearTimeout(moveSaveTimer);
+      unlistenMovedPromise.then((fn) => fn());
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -466,7 +587,7 @@ export default function App() {
             setShowOnboarding(false);
             setExpanded(false);
             setCollapsed(true);
-            void resizeForMode("pill", true);
+            void resizeForMode("pill", windowAnchorRef.current);
           }}
         />
       </div>
@@ -474,10 +595,10 @@ export default function App() {
   }
 
   return (
-    <div className="root">
+    <div className={`root ${windowAnchor === "bottom-right" ? "anchor-right" : ""}`}>
       {expanded && (
         <div className="panel oneui-panel">
-          <div className="oneui-header">
+          <div className="oneui-header" data-tauri-drag-region>
             <div className="oneui-title-wrap">
               <span className="oneui-title">{assistantName}</span>
               <span className={`oneui-status-chip ${hasKey ? "ok" : "warn"}`}>
@@ -762,6 +883,35 @@ export default function App() {
               )
             ) : (
               <>
+
+            <div className="oneui-group">
+              <div className="oneui-label">Position</div>
+              <div className="oneui-tabs" style={{ padding: 3 }}>
+                <button
+                  type="button"
+                  className={`oneui-tab ${windowAnchor === "top-center" ? "active" : ""}`}
+                  onClick={() => void applyAnchor("top-center")}
+                >
+                  Top Center
+                </button>
+                <button
+                  type="button"
+                  className={`oneui-tab ${windowAnchor === "bottom-right" ? "active" : ""}`}
+                  onClick={() => void applyAnchor("bottom-right")}
+                >
+                  Bottom Right
+                </button>
+                <button
+                  type="button"
+                  className={`oneui-tab ${windowAnchor === "custom" ? "active" : ""}`}
+                  disabled
+                  title="Drag the orb or panel header anywhere on screen"
+                >
+                  Custom
+                </button>
+              </div>
+              <div className="oneui-hint">Drag the orb or header bar to place anywhere.</div>
+            </div>
 
             <div className="oneui-group">
               <div className="oneui-label">Assistant name</div>
@@ -1173,7 +1323,12 @@ export default function App() {
         className={`morph-pill ${isOpen ? "open" : ""} ${avatarEnabled ? "has-avatar" : ""} ${state.status} ${state.activity}`}
         onMouseEnter={() => expandToPill(false)}
         onMouseLeave={scheduleCollapse}
+        onPointerDown={handlePillPointerDown}
         onClick={() => {
+          if (didDragRef.current) {
+            didDragRef.current = false;
+            return;
+          }
           if (!isOpen) expandToPill(true);
         }}
         onSubmit={handleActionClick}
@@ -1181,7 +1336,6 @@ export default function App() {
           e.preventDefault();
           toggleExpanded();
         }}
-        data-tauri-drag-region
       >
         <div className="orb-logo">
           {avatarEnabled ? (
