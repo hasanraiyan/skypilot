@@ -1098,14 +1098,25 @@ async fn run_persistent_loop(
     const WAKE_AWAKE_TIMEOUT: Duration = Duration::from_secs(20);
     let mut awake = !wake_cfg.enabled || !pending_prompts.is_empty();
     let mut last_awake_activity = Instant::now();
+    let mut session_episode_tasks: Vec<String> = Vec::new();
     let (wake_tx, mut wake_rx) = mpsc::unbounded_channel::<()>();
+    let emit_wake = |is_awake: bool, phrase: &str| {
+        if let Some(app) = shared.app_handle() {
+            let _ = app.emit(
+                "skypilot://wake",
+                json!({ "awake": is_awake, "phrase": phrase }),
+            );
+        }
+    };
     let mut wake_listener = if wake_cfg.enabled {
         shared.log("info", format!("Wake-word standby active (say \"{}\")", wake_cfg.phrase));
+        emit_wake(awake, &wake_cfg.phrase);
         Some(wake_word::WakeWordListener::start(
             wake_cfg.phrase.clone(),
             wake_tx.clone(),
         ))
     } else {
+        emit_wake(true, &wake_cfg.phrase);
         None
     };
     let mut last_activity = Instant::now();
@@ -1183,8 +1194,10 @@ async fn run_persistent_loop(
                         .chars()
                         .take(110)
                         .collect::<String>();
+                    let ep_entry = format!("{tid} ({}): {brief}", if ok { "ok" } else { "fail" });
+                    session_episode_tasks.push(ep_entry.clone());
                     if let Ok(mut rt) = manager.recent_tasks.lock() {
-                        rt.push(format!("{tid} ({}): {brief}", if ok { "ok" } else { "fail" }));
+                        rt.push(ep_entry);
                         if rt.len() > 3 {
                             let drop_n = rt.len() - 3;
                             rt.drain(0..drop_n);
@@ -1237,10 +1250,13 @@ async fn run_persistent_loop(
             if let Ok(mut g) = manager.resumption_handle.lock() {
                 *g = None;
             }
+            if !session_episode_tasks.is_empty() {
+                memory::append_episode(&format!("Compacted tasks: {}", session_episode_tasks.join(" | ")));
+                session_episode_tasks.clear();
+            }
             if let Ok(rt) = manager.recent_tasks.lock() {
                 if !rt.is_empty() {
                     let summary = rt.join(" | ");
-                    memory::append_episode(&format!("Compacted tasks: {summary}"));
                     pending_prompts.push(format!(
                         "[Session memory after compaction — do NOT reply aloud, just remember:] Recent tasks: {summary}. Core memory (USER.md, MEMORY.md) is already loaded in system instructions; use memory(action='search') if older details are needed."
                     ));
@@ -1258,6 +1274,7 @@ async fn run_persistent_loop(
                     last_awake_activity = Instant::now();
                     last_activity = Instant::now();
                     shared.log("ok", "Wake word detected — listening");
+                    emit_wake(true, &wake_cfg.phrase);
                     if let Some(app) = shared.app_handle() {
                         let _ = app.emit(
                             "skypilot://avatar",
@@ -1339,10 +1356,12 @@ async fn run_persistent_loop(
                             wake_tx.clone(),
                         ));
                         awake = false;
+                        emit_wake(false, &wake_cfg.phrase);
                         shared.set_activity(AgentActivity::Idle);
                         shared.log("info", format!("Wake-word standby active (say \"{}\")", wake_cfg.phrase));
                     } else {
                         awake = true;
+                        emit_wake(true, &wake_cfg.phrase);
                     }
                 }
                 let speaking_now = player.as_ref().map(|p| p.has_pending()).unwrap_or(false);
@@ -1355,6 +1374,7 @@ async fn run_persistent_loop(
                     && last_awake_activity.elapsed() >= WAKE_AWAKE_TIMEOUT
                 {
                     awake = false;
+                    emit_wake(false, &wake_cfg.phrase);
                     shared.set_activity(AgentActivity::Idle);
                     shared.log("info", "Returning to wake-word standby");
                 }
@@ -1376,7 +1396,10 @@ async fn run_persistent_loop(
                         break;
                     }
                     LiveCmd::SendText(text) => {
-                        awake = true;
+                        if !awake {
+                            awake = true;
+                            emit_wake(true, &wake_cfg.phrase);
+                        }
                         last_awake_activity = Instant::now();
                         if shared.status() != SessionStatus::Active {
                             shared.transition(
@@ -2259,6 +2282,14 @@ async fn run_persistent_loop(
     }
 
     let _ = mic_stop_tx.send(());
+    if !session_episode_tasks.is_empty() {
+        memory::append_episode(&format!(
+            "Session ended ({} tasks): {}",
+            session_episode_tasks.len(),
+            session_episode_tasks.join(" | ")
+        ));
+        session_episode_tasks.clear();
+    }
     if matches!(outcome, LoopOutcome::CleanExit) {
         shared.emit_fx(json!({ "type": "session_glow", "on": false }));
     }

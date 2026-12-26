@@ -12,6 +12,8 @@ pub const READ_MAX_CHARS: usize = 2000;
 pub const SEARCH_MAX_HITS: usize = 5;
 pub const SEARCH_MAX_CHARS: usize = 1200;
 pub const LIST_MAX_ENTRIES: usize = 50;
+pub const EPISODE_RETENTION_DAYS: i64 = 30;
+pub const RECENT_EPISODE_MAX_CHARS: usize = 300;
 
 /// Virtual File System abstraction for SkyPilot's persistent filesystem memory.
 /// Allows swapping storage backends (local Markdown, encrypted, SQLite, sync)
@@ -61,6 +63,7 @@ impl LocalFsVfs {
         if !memory_md.exists() {
             let _ = fs::write(&memory_md, "");
         }
+        let _ = prune_old_episodes_at(&self.root, current_epoch_days(), EPISODE_RETENTION_DAYS);
         Ok(())
     }
 
@@ -510,13 +513,115 @@ pub fn ensure_initialized() -> Result<PathBuf, String> {
     Ok(vfs.root().to_path_buf())
 }
 
-/// Returns today's UTC date formatted as `YYYY-MM-DD`.
-pub fn today_ymd() -> String {
-    let secs = SystemTime::now()
+fn current_epoch_days() -> i64 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
-        .unwrap_or(0);
-    let days = secs.div_euclid(86_400);
+        .unwrap_or(0)
+        .div_euclid(86_400)
+}
+
+/// Howard Hinnant's inverse civil_from_days: converts `YYYY-MM-DD` to epoch days.
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = (y - era * 400) as u64;
+    let m = m as i64;
+    let mp = if m > 2 { m - 3 } else { m + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + d as u64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe as i64 - 719_468
+}
+
+fn parse_episode_filename_days(fname: &str) -> Option<i64> {
+    if !is_episode_date_md(fname) {
+        return None;
+    }
+    let y: i64 = fname[0..4].parse().ok()?;
+    let m: u32 = fname[5..7].parse().ok()?;
+    let d: u32 = fname[8..10].parse().ok()?;
+    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+        return None;
+    }
+    Some(days_from_civil(y, m, d))
+}
+
+/// Deletes `episodes/YYYY-MM-DD.md` files strictly older than `keep_days`.
+pub fn prune_old_episodes_at(root: &Path, today_days: i64, keep_days: i64) -> usize {
+    let dir = root.join("episodes");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.filter_map(|e| e.ok()) {
+        let path = entry.path();
+        let Some(fname) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if let Some(file_days) = parse_episode_filename_days(fname) {
+            if today_days - file_days > keep_days && fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    removed
+}
+
+/// Clears all daily episode files inside `%LOCALAPPDATA%\SkyPilot\memory\episodes\`.
+pub fn clear_all_episodes() -> Result<usize, String> {
+    let vfs = default_vfs()?;
+    let dir = vfs.root().join("episodes");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Ok(0);
+    };
+    let mut removed = 0usize;
+    for entry in entries.filter_map(|e| e.ok()) {
+        let path = entry.path();
+        if path.is_file() && path.extension().and_then(|x| x.to_str()) == Some("md") {
+            if fs::remove_file(&path).is_ok() {
+                removed += 1;
+            }
+        }
+    }
+    Ok(removed)
+}
+
+/// Reads the last 2–3 non-empty lines from the latest `episodes/YYYY-MM-DD.md` file (capped at `max_chars`).
+pub fn load_recent_episode_hint_at(root: &Path, max_chars: usize) -> String {
+    let dir = root.join("episodes");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return String::new();
+    };
+    let mut files: Vec<(String, PathBuf)> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let p = e.path();
+            let fname = p.file_name()?.to_str()?.to_string();
+            if p.is_file() && is_episode_date_md(&fname) {
+                Some((fname, p))
+            } else {
+                None
+            }
+        })
+        .collect();
+    files.sort_by(|a, b| b.0.cmp(&a.0));
+    let Some((_, latest_path)) = files.first() else {
+        return String::new();
+    };
+    let Ok(raw) = fs::read_to_string(latest_path) else {
+        return String::new();
+    };
+    let non_empty: Vec<&str> = raw.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if non_empty.is_empty() {
+        return String::new();
+    }
+    let start = non_empty.len().saturating_sub(3);
+    truncate_chars(&non_empty[start..].join("\n"), max_chars)
+}
+
+/// Returns today's UTC date formatted as `YYYY-MM-DD`.
+pub fn today_ymd() -> String {
+    let days = current_epoch_days();
     // Howard Hinnant's civil_from_days algorithm.
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -555,6 +660,10 @@ pub fn load_core_prompt() -> String {
     }
     if !mem.is_empty() {
         sections.push(format!("MEMORY_INDEX:\n{mem}"));
+    }
+    let recent_ep = load_recent_episode_hint_at(vfs.root(), RECENT_EPISODE_MAX_CHARS);
+    if !recent_ep.is_empty() {
+        sections.push(format!("RECENT_EPISODES:\n{recent_ep}"));
     }
     sections.join("\n\n")
 }
@@ -731,6 +840,34 @@ mod tests {
         let mem_read = vfs.read("MEMORY.md").unwrap()["content"].as_str().unwrap().to_string();
         assert!(mem_read.lines().count() <= MEMORY_MD_CAP_LINES);
         assert!(mem_read.chars().count() <= MEMORY_MD_CAP_CHARS);
+        let _ = fs::remove_dir_all(vfs.root());
+    }
+
+    #[test]
+    fn loads_recent_episode_hint_and_prunes_old_episodes() {
+        let vfs = temp_vfs("episodes");
+        let ep_dir = vfs.root().join("episodes");
+        fs::write(ep_dir.join("2026-10-01.md"), "- old task\n").unwrap();
+        fs::write(ep_dir.join("2026-12-25.md"), "- prev day\n").unwrap();
+        fs::write(
+            ep_dir.join("2026-12-26.md"),
+            "- task 1\n- task 2\n- task 3\n- task 4\n",
+        )
+        .unwrap();
+
+        let hint = load_recent_episode_hint_at(vfs.root(), RECENT_EPISODE_MAX_CHARS);
+        assert!(!hint.contains("task 1"));
+        assert!(hint.contains("task 2"));
+        assert!(hint.contains("task 4"));
+        assert!(hint.chars().count() <= RECENT_EPISODE_MAX_CHARS);
+
+        let today = days_from_civil(2026, 12, 26);
+        let pruned = prune_old_episodes_at(vfs.root(), today, EPISODE_RETENTION_DAYS);
+        assert_eq!(pruned, 1);
+        assert!(!ep_dir.join("2026-10-01.md").exists());
+        assert!(ep_dir.join("2026-12-25.md").exists());
+        assert!(ep_dir.join("2026-12-26.md").exists());
+
         let _ = fs::remove_dir_all(vfs.root());
     }
 }

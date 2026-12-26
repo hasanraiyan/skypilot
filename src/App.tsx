@@ -45,6 +45,12 @@ export default function App() {
   const [wakeEnabled, setWakeEnabled] = useState(true);
   const [wakePhrase, setWakePhrase] = useState("Friday");
   const [wakeSaved, setWakeSaved] = useState(false);
+  const [wakeAwake, setWakeAwake] = useState(true);
+  const wakeAwakeRef = useRef(true);
+  const [memoryFiles, setMemoryFiles] = useState<Array<{ path: string; sizeBytes: number }>>([]);
+  const [memoryPreview, setMemoryPreview] = useState<{ path: string; content: string } | null>(
+    null,
+  );
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [modelId, setModelId] = useState("gemini-4-live");
   const [liveScreen, setLiveScreen] = useState(true);
@@ -380,6 +386,13 @@ export default function App() {
     invoke<string[]>("list_speakers").then(setSpeakers).catch(() => {});
     invoke<string[]>("get_browser_bridge_status").then(setBridgeProfiles).catch(() => {});
     invoke<string>("get_chrome_extension_path").then(setExtensionPath).catch(() => {});
+    invoke<{ ok: boolean; files?: Array<{ path: string; sizeBytes: number }> }>(
+      "memory_list_files",
+    )
+      .then((res) => {
+        if (res.ok && Array.isArray(res.files)) setMemoryFiles(res.files);
+      })
+      .catch(() => {});
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.ctrlKey && e.key === ",") {
@@ -448,6 +461,39 @@ export default function App() {
     const unlistenMicPromise = listen<number>("skypilot://mic-level", (event) => {
       setMicLevel(event.payload);
     });
+    const playWakeChime = () => {
+      try {
+        const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+        if (!AudioCtx) return;
+        const ctx = new AudioCtx();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(880, ctx.currentTime);
+        osc.frequency.exponentialRampToValueAtTime(1174, ctx.currentTime + 0.06);
+        gain.gain.setValueAtTime(0.05, ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.09);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start();
+        osc.stop(ctx.currentTime + 0.095);
+        window.setTimeout(() => void ctx.close(), 180);
+      } catch {
+        // Ignore audio context restriction
+      }
+    };
+    const unlistenWakePromise = listen<{ awake: boolean; phrase?: string }>(
+      "skypilot://wake",
+      (event) => {
+        const nextAwake = Boolean(event.payload?.awake);
+        const prevAwake = wakeAwakeRef.current;
+        wakeAwakeRef.current = nextAwake;
+        setWakeAwake(nextAwake);
+        if (!prevAwake && nextAwake) {
+          playWakeChime();
+        }
+      },
+    );
     const unlistenConfirmPromise = listen<{
       id: string;
       summary: string;
@@ -506,6 +552,7 @@ export default function App() {
       clearCollapseTimer();
       unlistenPromise.then((fn) => fn());
       unlistenMicPromise.then((fn) => fn());
+      unlistenWakePromise.then((fn) => fn());
       unlistenConfirmPromise.then((fn) => fn());
       if (boundHotkey) unregister(boundHotkey).catch(() => {});
     };
@@ -1146,6 +1193,114 @@ export default function App() {
             </div>
 
             <div className="oneui-group">
+              <div className="bridge-head">
+                <div className="oneui-label">Memory</div>
+                <div className="bridge-actions">
+                  <button
+                    className="oneui-btn-ghost"
+                    onClick={() =>
+                      invoke("open_memory_folder").catch((err) => setError(String(err)))
+                    }
+                  >
+                    Open Folder
+                  </button>
+                  <button
+                    className="oneui-btn-ghost danger"
+                    onClick={() =>
+                      invoke<number>("memory_clear_episodes")
+                        .then(() => {
+                          setMemoryPreview(null);
+                          return invoke<{ ok: boolean; files?: Array<{ path: string; sizeBytes: number }> }>(
+                            "memory_list_files",
+                          );
+                        })
+                        .then((res) => {
+                          if (res?.ok && Array.isArray(res.files)) setMemoryFiles(res.files);
+                        })
+                        .catch((err) => setError(String(err)))
+                    }
+                  >
+                    Clear Episodes
+                  </button>
+                </div>
+              </div>
+              {memoryFiles.length === 0 ? (
+                <div className="oneui-hint">No memory files yet.</div>
+              ) : (
+                <div className="mem-list">
+                  {memoryFiles.map((f) => (
+                    <div key={f.path} className="mem-row">
+                      <button
+                        type="button"
+                        className="mem-name"
+                        title={`Preview ${f.path}`}
+                        onClick={() =>
+                          invoke<{ ok: boolean; content?: string; error?: string }>(
+                            "memory_read_file",
+                            { path: f.path },
+                          )
+                            .then((res) => {
+                              if (res.ok) {
+                                setMemoryPreview({ path: f.path, content: res.content || "(empty)" });
+                              } else {
+                                setError(res.error || "Read failed");
+                              }
+                            })
+                            .catch((err) => setError(String(err)))
+                        }
+                      >
+                        {f.path}
+                        <span className="mem-size">{f.sizeBytes}B</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="mem-del"
+                        title={`Delete ${f.path}`}
+                        onClick={() =>
+                          invoke<{ ok: boolean; error?: string }>("memory_delete_file", {
+                            path: f.path,
+                          })
+                            .then((res) => {
+                              if (!res.ok) {
+                                setError(res.error || "Delete failed");
+                                return null;
+                              }
+                              if (memoryPreview?.path === f.path) setMemoryPreview(null);
+                              return invoke<{
+                                ok: boolean;
+                                files?: Array<{ path: string; sizeBytes: number }>;
+                              }>("memory_list_files");
+                            })
+                            .then((res) => {
+                              if (res?.ok && Array.isArray(res.files)) setMemoryFiles(res.files);
+                            })
+                            .catch((err) => setError(String(err)))
+                        }
+                      >
+                        ×
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+              {memoryPreview && (
+                <div className="mem-preview">
+                  <div className="bridge-head">
+                    <span className="oneui-hint">{memoryPreview.path}</span>
+                    <button
+                      type="button"
+                      className="oneui-btn-ghost"
+                      onClick={() => setMemoryPreview(null)}
+                    >
+                      Close
+                    </button>
+                  </div>
+                  <pre className="mem-pre">{memoryPreview.content}</pre>
+                </div>
+              )}
+            </div>
+
+            <div className="oneui-group">
               <div className="oneui-label">About you</div>
               <textarea
                 className="oneui-field"
@@ -1372,7 +1527,9 @@ export default function App() {
       )}
 
       <form
-        className={`morph-pill ${isOpen ? "open" : ""} ${avatarEnabled ? "has-avatar" : ""} ${state.status} ${state.activity}`}
+        className={`morph-pill ${isOpen ? "open" : ""} ${avatarEnabled ? "has-avatar" : ""} ${
+          wakeEnabled && state.status === "active" ? (wakeAwake ? "wake-awake" : "wake-sleeping") : ""
+        } ${state.status} ${state.activity}`}
         onMouseEnter={() => expandToPill(false)}
         onMouseLeave={scheduleCollapse}
         onPointerDown={handlePillPointerDown}

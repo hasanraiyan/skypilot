@@ -671,6 +671,10 @@ pub fn run() {
             get_user_context,
             save_user_context,
             open_memory_folder,
+            memory_list_files,
+            memory_read_file,
+            memory_delete_file,
+            memory_clear_episodes,
             get_assistant_name,
             save_assistant_name,
             get_wake_word_config,
@@ -788,6 +792,26 @@ fn open_memory_folder() -> Result<(), String> {
         .spawn()
         .map_err(|e| format!("Could not open memory folder: {e}"))?;
     Ok(())
+}
+
+#[tauri::command]
+fn memory_list_files() -> serde_json::Value {
+    memory::execute(&serde_json::json!({ "action": "list" }))
+}
+
+#[tauri::command]
+fn memory_read_file(path: String) -> serde_json::Value {
+    memory::execute(&serde_json::json!({ "action": "read", "path": path }))
+}
+
+#[tauri::command]
+fn memory_delete_file(path: String) -> serde_json::Value {
+    memory::execute(&serde_json::json!({ "action": "delete", "path": path }))
+}
+
+#[tauri::command]
+fn memory_clear_episodes() -> Result<usize, String> {
+    memory::clear_all_episodes()
 }
 
 #[tauri::command]
