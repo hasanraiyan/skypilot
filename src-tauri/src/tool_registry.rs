@@ -73,12 +73,13 @@ pub fn all_tools() -> Vec<ToolEntry> {
             declaration: || {
                 json!({
                     "name": "run_computer_task",
-                    "description": "Runs ONE small, focused visual computer-control step in the background (e.g. 'Ensure Chrome is open', 'Focus address bar, go to youtube.com', 'Search for Aashiq Banaya Aapne and press Enter', 'Click the first video thumbnail'). Always check ui.active/ui.open first: if an app like Chrome is already open (and the user didn't ask for a different profile), focus it or navigate directly instead of double-clicking its desktop shortcut again. ONLY ONE computer-use task can run at a time. Returns immediately with a `taskId` — when it finishes, you are auto-notified with a fresh screenshot so you can inspect the screen and decide the next single step.",
+                    "description": "Runs ONE small, focused visual computer-control step (e.g. 'Ensure Chrome is open', 'Go to youtube.com', 'Search for Aashiq Banaya Aapne and press Enter', 'Click the first video thumbnail'). Set wait=true (default) to wait for completion and receive the final result + fresh screenshot directly in one clean turn. Set wait=false only when you want it to run in the background while continuing to talk. Always check ui.active/ui.open first. ONLY ONE computer-use task can run at a time.",
                     "parameters": {
                         "type": "OBJECT",
                         "properties": {
                             "goal": { "type": "STRING", "description": "ONE small, concrete UI step based on what is currently visible on screen (never dump a huge multi-app workflow in one call)." },
                             "maxSteps": { "type": "INTEGER", "description": "Optional max action steps for this micro-task (1-6, default 4)." },
+                            "wait": { "type": "BOOLEAN", "description": "Optional: true (default) waits for the step to finish and returns the fresh screenshot immediately; false runs in background and returns a taskId." },
                             "expect": {
                                 "type": "OBJECT",
                                 "description": "Optional postcondition checked before accepting done: { windowTitleContains?, urlContains?, domContains? }."

@@ -1660,6 +1660,7 @@ async fn run_persistent_loop(
                                     .map(|n| (n as usize).clamp(1, 6))
                                     .or(Some(4));
                                 let expect = args.get("expect").cloned();
+                                let wait_for_done = args.get("wait").and_then(|v| v.as_bool()).unwrap_or(true);
                                 let tid = format!("task_{}", manager.next_task_id.fetch_add(1, Ordering::SeqCst));
                                 let cancel_flag = Arc::new(AtomicBool::new(false));
                                 let prog = Arc::new(Mutex::new(computer_agent::TaskProgress {
@@ -1674,6 +1675,65 @@ async fn run_persistent_loop(
                                 active_bg_tasks.fetch_add(1, Ordering::SeqCst);
                                 shared.set_activity(AgentActivity::Working);
 
+                                if wait_for_done {
+                                    let cu_res = computer_agent::run_computer_task(
+                                        &shared,
+                                        live_stream.as_deref(),
+                                        &recorder,
+                                        &goal,
+                                        max_steps,
+                                        expect,
+                                        Some(cancel_flag),
+                                        Some(prog),
+                                    )
+                                    .await;
+                                    active_bg_tasks.fetch_sub(1, Ordering::SeqCst);
+                                    let ok = cu_res.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+                                    let brief = cu_res
+                                        .get("summary")
+                                        .or_else(|| cu_res.get("error"))
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .chars()
+                                        .take(110)
+                                        .collect::<String>();
+                                    let line = format!("{tid} ({}): {brief}", if ok { "ok" } else { "fail" });
+                                    session_episode_tasks.push(line.clone());
+                                    if let Ok(mut rt) = manager.recent_tasks.lock() {
+                                        rt.push(line);
+                                        if rt.len() > 3 {
+                                            let drop_n = rt.len() - 3;
+                                            rt.drain(0..drop_n);
+                                        }
+                                    }
+                                    let img_out = if live_screen {
+                                        capture_masked_screenshot_part(
+                                            &live_stream,
+                                            &recorder,
+                                            &format!("cu_sync_{tid}_to_live"),
+                                            "cu_sync_snapshot",
+                                        )
+                                        .and_then(|(part, seq, thumb)| {
+                                            last_sent_frame_seq = seq;
+                                            last_sent_thumb = Some(thumb);
+                                            part.pointer("/inlineData/data")
+                                                .and_then(|v| v.as_str())
+                                                .map(|b64| ("image/jpeg", b64.to_string()))
+                                        })
+                                    } else {
+                                        None
+                                    };
+                                    (
+                                        json!({
+                                            "ok": ok,
+                                            "taskId": tid,
+                                            "status": if ok { "done" } else { "failed" },
+                                            "active": active_window_summary(),
+                                            "result": cu_res,
+                                        }),
+                                        img_out,
+                                    )
+                                } else {
                                 let shared_bg = Arc::clone(&shared);
                                 let stream_bg = live_stream.clone();
                                 let rec_bg = Arc::clone(&recorder);
@@ -1706,6 +1766,7 @@ async fn run_persistent_loop(
                                     }),
                                     None,
                                 )
+                                }
                                 }
                             } else if name == "wait_for_change" {
                                 if active_bg_tasks.load(Ordering::SeqCst) > 0 {
