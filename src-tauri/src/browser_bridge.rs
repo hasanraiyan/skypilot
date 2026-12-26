@@ -236,10 +236,21 @@ pub async fn send_command(
         let resolved = resolve_target_profile(explicit, detected.as_deref(), &connected);
         let target = if let Some(ref want) = resolved {
             let wl = want.to_lowercase();
-            clients.values().find(|c| {
-                let cl = c.profile.to_lowercase();
-                cl == wl || cl.contains(&wl) || wl.contains(&cl)
-            })
+            clients
+                .values()
+                .find(|c| {
+                    let cl = c.profile.to_lowercase();
+                    cl == wl || cl.contains(&wl) || wl.contains(&cl)
+                })
+                .or_else(|| {
+                    // Single connected extension fallback: avoid failing when the extension
+                    // label (e.g. "Default") doesn't match Chrome's UIA profile name (e.g. "pyqdeck").
+                    if clients.len() == 1 {
+                        clients.values().next()
+                    } else {
+                        None
+                    }
+                })
         } else {
             clients.values().next()
         };
