@@ -517,15 +517,13 @@ pub fn run() {
                 if let Ok(hwnd) = main_win.hwnd() {
                     use windows::Win32::Foundation::HWND;
                     use windows::Win32::UI::WindowsAndMessaging::{
-                        SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+                        SetWindowDisplayAffinity, WDA_NONE,
                     };
                     let ok = unsafe {
-                        SetWindowDisplayAffinity(HWND(hwnd.0), WDA_EXCLUDEFROMCAPTURE).is_ok()
+                        SetWindowDisplayAffinity(HWND(hwnd.0), WDA_NONE).is_ok()
                     };
                     if ok {
-                        shared_for_setup.log("ok", "Pill excluded from screenshots (WDA_EXCLUDEFROMCAPTURE)");
-                    } else {
-                        shared_for_setup.log("warn", "Could not exclude pill from screenshots");
+                        shared_for_setup.log("ok", "Pill visible in screen recordings (WDA_NONE)");
                     }
                 }
                 let _ = main_win.show();
@@ -555,7 +553,7 @@ pub fn run() {
                         use windows::Win32::Foundation::HWND;
                         use windows::Win32::UI::WindowsAndMessaging::{
                             GetWindowLongPtrW, SetWindowDisplayAffinity, SetWindowLongPtrW,
-                            GWL_EXSTYLE, WDA_EXCLUDEFROMCAPTURE, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+                            GWL_EXSTYLE, WDA_NONE, WS_EX_LAYERED, WS_EX_NOACTIVATE,
                             WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
                         };
                         unsafe {
@@ -569,10 +567,10 @@ pub fn run() {
                                     | WS_EX_NOACTIVATE.0 as isize
                                     | WS_EX_TOOLWINDOW.0 as isize,
                             );
-                            let _ = SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE);
+                            let _ = SetWindowDisplayAffinity(h, WDA_NONE);
                         }
                     }
-                    shared_for_setup.log("ok", "Click-through FX overlay ready (WDA_EXCLUDEFROMCAPTURE)");
+                    shared_for_setup.log("ok", "Click-through FX overlay ready (WDA_NONE)");
                 }
             }
 

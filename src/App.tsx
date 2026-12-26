@@ -45,8 +45,11 @@ export default function App() {
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [modelId, setModelId] = useState("gemini-4-live");
   const [liveScreen, setLiveScreen] = useState(true);
-  const [showInRecording, setShowInRecording] = useState(false);
-  const [recordVideo, setRecordVideo] = useState(false);
+  const [showInRecording, setShowInRecording] = useState<boolean>(() => {
+    const saved = window.localStorage.getItem("skypilot.showInRecording");
+    return saved === null ? true : saved === "true";
+  });
+  const [recordVideo, setRecordVideo] = useState(true);
   const [avatarEnabled, setAvatarEnabled] = useState<boolean>(() => {
     const saved = window.localStorage.getItem("skypilot.avatarEnabled");
     return saved === null ? true : saved === "true";
@@ -225,6 +228,9 @@ export default function App() {
       .catch(() => {});
     invoke<string>("get_user_context").then(setUserContext).catch(() => {});
     invoke<boolean>("get_video_recording_enabled").then(setRecordVideo).catch(() => {});
+    if (window.localStorage.getItem("skypilot.showInRecording") === "false") {
+      invoke<boolean>("set_capture_visibility", { visible: false }).catch(() => {});
+    }
     invoke<string[]>("list_mics").then(setMics).catch(() => {});
     invoke<string[]>("list_speakers").then(setSpeakers).catch(() => {});
     invoke<string[]>("get_browser_bridge_status").then(setBridgeProfiles).catch(() => {});
@@ -1039,6 +1045,7 @@ export default function App() {
                   checked={showInRecording}
                   onChange={(e) => {
                     const next = e.target.checked;
+                    window.localStorage.setItem("skypilot.showInRecording", String(next));
                     invoke<boolean>("set_capture_visibility", { visible: next })
                       .then(setShowInRecording)
                       .catch((err) => setError(String(err)));

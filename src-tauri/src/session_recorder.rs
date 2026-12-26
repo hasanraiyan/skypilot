@@ -44,21 +44,23 @@ fn video_flag_path() -> Option<PathBuf> {
 }
 
 pub fn is_video_recording_enabled() -> bool {
-    video_flag_path().map(|p| p.is_file()).unwrap_or(false)
+    let Some(path) = video_flag_path() else {
+        return true;
+    };
+    match fs::read_to_string(&path) {
+        Ok(raw) => raw.trim() != "0",
+        Err(_) => true,
+    }
 }
 
 pub fn set_video_recording_enabled(enabled: bool) -> Result<bool, String> {
     let Some(path) = video_flag_path() else {
         return Err("LOCALAPPDATA not set.".to_string());
     };
-    if enabled {
-        if let Some(parent) = path.parent() {
-            let _ = fs::create_dir_all(parent);
-        }
-        fs::write(&path, "1").map_err(|e| e.to_string())?;
-    } else if path.exists() {
-        let _ = fs::remove_file(&path);
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
     }
+    fs::write(&path, if enabled { "1" } else { "0" }).map_err(|e| e.to_string())?;
     Ok(enabled)
 }
 
