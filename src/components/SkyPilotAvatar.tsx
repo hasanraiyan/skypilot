@@ -15,7 +15,8 @@ interface SkyPilotAvatarProps {
 
 type AvatarEventPayload =
   | { type: "emotion"; emotion: SakuraEmotion }
-  | { type: "reaction"; reaction: string };
+  | { type: "reaction"; reaction: string }
+  | { type: "transcript"; text: string };
 
 const ALLOWED_EMOTIONS = new Set<SakuraEmotion>([
   "neutral",
@@ -72,8 +73,25 @@ export function SkyPilotAvatar({
     if (prevActivityRef.current !== activity) {
       prevActivityRef.current = activity;
       setOverrideEmotion(null);
+      if (activity !== "speaking") {
+        avatarRef.current?.feedVolume(0);
+      }
     }
   }, [activity]);
+
+  // Direct real-time AI voice playback volume -> Sakura mouth lip-sync (~30 Hz).
+  useEffect(() => {
+    const unlistenVolPromise = listen<number>(
+      "skypilot://avatar-volume",
+      (event) => {
+        const vol = typeof event.payload === "number" ? event.payload : 0;
+        avatarRef.current?.feedVolume(Math.max(0, Math.min(1, vol)));
+      },
+    );
+    return () => {
+      void unlistenVolPromise.then((fn) => fn());
+    };
+  }, []);
 
   useEffect(() => {
     const unlistenPromise = listen<AvatarEventPayload>(
@@ -93,6 +111,8 @@ export function SkyPilotAvatar({
           } else {
             void avatarRef.current?.play(payload.reaction);
           }
+        } else if (payload.type === "transcript" && payload.text) {
+          avatarRef.current?.feedTranscriptHint(payload.text);
         }
       },
     );

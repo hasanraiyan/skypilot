@@ -100,6 +100,7 @@ pub fn resolve(id: &str, allow: bool, always_allow_session: bool) -> bool {
 }
 
 /// Returns whether the user opted into "Always allow this session".
+#[cfg(test)]
 pub fn is_always_allowed_this_session() -> bool {
     manager().always_allow_session.load(Ordering::SeqCst)
 }

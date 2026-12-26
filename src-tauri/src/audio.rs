@@ -2,7 +2,7 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -23,6 +23,7 @@ pub enum VadEvent {
 /// Supports instant flush/clear for barge-in or emergency stop.
 pub struct AudioPlayer {
     queue: Arc<Mutex<VecDeque<f32>>>,
+    current_rms: Arc<AtomicU32>,
     _stream: Option<cpal::Stream>,
     output_rate: u32,
     pub device_name: String,
@@ -79,7 +80,9 @@ impl AudioPlayer {
         let queue = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(
             output_rate as usize * 2,
         )));
+        let current_rms = Arc::new(AtomicU32::new(0.0f32.to_bits()));
         let q_cb = Arc::clone(&queue);
+        let rms_cb = Arc::clone(&current_rms);
 
         let err_fn = |_| {};
         let config: StreamConfig = supported.clone().into();
@@ -89,12 +92,18 @@ impl AudioPlayer {
                     &config,
                     move |data: &mut [f32], _| {
                         let mut q = q_cb.lock().unwrap();
+                        let mut sum_sq = 0.0f32;
+                        let mut n = 0usize;
                         for frame in data.chunks_mut(channels) {
                             let sample = q.pop_front().unwrap_or(0.0);
+                            sum_sq += sample * sample;
+                            n += 1;
                             for ch in frame.iter_mut() {
                                 *ch = sample;
                             }
                         }
+                        let rms = if n > 0 { (sum_sq / n as f32).sqrt() } else { 0.0 };
+                        rms_cb.store(rms.to_bits(), Ordering::Relaxed);
                     },
                     err_fn,
                     None,
@@ -107,13 +116,19 @@ impl AudioPlayer {
                     &config,
                     move |data: &mut [i16], _| {
                         let mut q = q_cb.lock().unwrap();
+                        let mut sum_sq = 0.0f32;
+                        let mut n = 0usize;
                         for frame in data.chunks_mut(channels) {
-                            let sample =
-                                (q.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0) * 32767.0) as i16;
+                            let f = q.pop_front().unwrap_or(0.0).clamp(-1.0, 1.0);
+                            sum_sq += f * f;
+                            n += 1;
+                            let sample = (f * 32767.0) as i16;
                             for ch in frame.iter_mut() {
                                 *ch = sample;
                             }
                         }
+                        let rms = if n > 0 { (sum_sq / n as f32).sqrt() } else { 0.0 };
+                        rms_cb.store(rms.to_bits(), Ordering::Relaxed);
                     },
                     err_fn,
                     None,
@@ -134,6 +149,7 @@ impl AudioPlayer {
 
         Ok(Self {
             queue,
+            current_rms,
             _stream: Some(stream),
             output_rate,
             device_name,
@@ -174,6 +190,12 @@ impl AudioPlayer {
         if let Ok(mut q) = self.queue.lock() {
             q.clear();
         }
+        self.current_rms.store(0.0f32.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Returns a cloned handle to the live playback RMS (0.0..=1.0) for lip-sync UI polling.
+    pub fn playback_rms_handle(&self) -> Arc<AtomicU32> {
+        Arc::clone(&self.current_rms)
     }
 
     pub fn has_pending(&self) -> bool {

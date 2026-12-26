@@ -997,6 +997,40 @@ async fn run_persistent_loop(
         }
     };
 
+    // Real-time lip-sync emitter: streams live AI speaker playback RMS (~30 Hz) to Sakura avatar.
+    struct LipSyncGuard(Arc<AtomicBool>, Option<tauri::AppHandle>);
+    impl Drop for LipSyncGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+            if let Some(ref app) = self.1 {
+                let _ = app.emit("skypilot://avatar-volume", 0.0f32);
+            }
+        }
+    }
+    let lip_stop = Arc::new(AtomicBool::new(false));
+    let _lip_guard = LipSyncGuard(Arc::clone(&lip_stop), shared.app_handle());
+    if let (Some(ref p), Some(app)) = (&player, shared.app_handle()) {
+        let rms_handle = p.playback_rms_handle();
+        let stop_bg = Arc::clone(&lip_stop);
+        tokio::spawn(async move {
+            let mut last_sent = -1.0f32;
+            while !stop_bg.load(Ordering::SeqCst) {
+                let raw = f32::from_bits(rms_handle.load(Ordering::Relaxed));
+                // Boost normal speech RMS (~0.04..0.25) to expressive 0.0..1.0 mouth openness.
+                let level = if raw < 0.004 {
+                    0.0
+                } else {
+                    ((raw * 4.5).sqrt()).clamp(0.0, 1.0)
+                };
+                if (level - last_sent).abs() >= 0.02 || (level == 0.0 && last_sent != 0.0) {
+                    let _ = app.emit("skypilot://avatar-volume", level);
+                    last_sent = level;
+                }
+                tokio::time::sleep(Duration::from_millis(33)).await;
+            }
+        });
+    }
+
     // Continuous 16 kHz PCM mic capture stream (100ms batched, silence-gated, echo-shielded)
     let (mic_tx, mut mic_rx) = mpsc::unbounded_channel::<String>();
     let (vad_tx, mut vad_rx) = mpsc::unbounded_channel::<audio::VadEvent>();
@@ -2003,6 +2037,16 @@ async fn run_persistent_loop(
                         }
                     }
                     if !suppressing_repeat {
+                        if let Some(tx) = sc.pointer("/outputTranscription/text").and_then(|v| v.as_str()) {
+                            if !tx.trim().is_empty() {
+                                if let Some(app) = shared.app_handle() {
+                                    let _ = app.emit(
+                                        "skypilot://avatar",
+                                        json!({ "type": "transcript", "text": tx }),
+                                    );
+                                }
+                            }
+                        }
                         if let Some(parts) = sc.pointer("/modelTurn/parts").and_then(|v| v.as_array()) {
                             for part in parts {
                                 if let Some(inline) = part.get("inlineData") {
