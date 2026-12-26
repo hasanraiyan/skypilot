@@ -1737,6 +1737,7 @@ async fn run_persistent_loop(
                                     (json!({ "ok": false, "error": format!("Unknown taskId: {tid}") }), None)
                                 }
                             } else if name == "render_visual" {
+                                let diagram = args.get("diagram").filter(|v| v.is_object());
                                 let raw_html = args.get("html").and_then(|v| v.as_str()).unwrap_or("").trim();
                                 let brief = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("").trim();
                                 let duration_ms = args
@@ -1759,8 +1760,83 @@ async fn run_persistent_loop(
                                             .unwrap_or(true)
                                     });
 
-                                if !raw_html.is_empty() {
-                                    // Direct zero-LLM-call path: sanitize and display immediately in sandboxed iframe!
+                                if let Some(diag) = diagram {
+                                    // Low-token Tier 2 template path: ~50 tokens, 0 extra LLM calls, instant render!
+                                    match visual_designer::render_diagram_template(diag, dark_bg) {
+                                        Ok(html) => {
+                                            shared.emit_fx(json!({
+                                                "type": "visual_card",
+                                                "html": html,
+                                                "durationMs": duration_ms,
+                                                "darkBg": dark_bg,
+                                            }));
+                                            recorder.record_event(
+                                                "fx.visual_card",
+                                                json!({ "mode": "template", "darkBg": dark_bg, "bytes": html.len(), "durationMs": duration_ms }),
+                                            );
+                                            shared.log("ok", "Rendered diagram template card (0 extra LLM calls)");
+                                            (
+                                                json!({
+                                                    "ok": true,
+                                                    "status": "rendered",
+                                                    "mode": "template",
+                                                    "durationMs": duration_ms,
+                                                    "darkBg": dark_bg
+                                                }),
+                                                None,
+                                            )
+                                        }
+                                        Err(e) => (
+                                            json!({ "ok": false, "error": e }),
+                                            None,
+                                        ),
+                                    }
+                                } else if !brief.is_empty() {
+                                    // Tier 3 custom illustration path: delegate to cheap fast designer model (~15 Live tokens).
+                                    let shared_bg = Arc::clone(&shared);
+                                    let rec_bg = Arc::clone(&recorder);
+                                    let brief_owned = brief.to_string();
+                                    tokio::spawn(async move {
+                                        match visual_designer::generate_visual_html(&brief_owned, dark_bg).await {
+                                            Ok(html) => {
+                                                shared_bg.emit_fx(json!({
+                                                    "type": "visual_card",
+                                                    "html": html,
+                                                    "durationMs": duration_ms,
+                                                    "darkBg": dark_bg,
+                                                }));
+                                                rec_bg.record_event(
+                                                    "fx.visual_card",
+                                                    json!({ "mode": "designer", "prompt": brief_owned, "darkBg": dark_bg, "bytes": html.len(), "durationMs": duration_ms }),
+                                                );
+                                                if let Some(dir) = rec_bg.dir_display() {
+                                                    let path = std::path::Path::new(&dir)
+                                                        .join("frames")
+                                                        .join(format!("visual_{}.html", telemetry::now_ms()));
+                                                    let full = format!(
+                                                        "<!doctype html><html><body style='margin:0;height:100vh;display:grid;place-items:center;background:#0f172a;font-family:Segoe UI,system-ui,sans-serif'>{html}</body></html>"
+                                                    );
+                                                    let _ = std::fs::write(path, full);
+                                                }
+                                                shared_bg.log("ok", "Rendered live visual card (designer model)");
+                                            }
+                                            Err(e) => {
+                                                shared_bg.log("warn", format!("render_visual failed: {e}"));
+                                                rec_bg.record_event("fx.visual_error", json!({ "error": e }));
+                                            }
+                                        }
+                                    });
+                                    (
+                                        json!({
+                                            "ok": true,
+                                            "status": "rendering",
+                                            "mode": "designer",
+                                            "durationMs": duration_ms
+                                        }),
+                                        None,
+                                    )
+                                } else if !raw_html.is_empty() {
+                                    // Direct raw HTML override (sanitized).
                                     let html = visual_designer::sanitize_visual_html(
                                         &visual_designer::strip_code_fences(raw_html),
                                     );
@@ -1778,76 +1854,23 @@ async fn run_persistent_loop(
                                         }));
                                         recorder.record_event(
                                             "fx.visual_card",
-                                            json!({ "direct": true, "darkBg": dark_bg, "bytes": html.len(), "durationMs": duration_ms }),
+                                            json!({ "mode": "direct_html", "darkBg": dark_bg, "bytes": html.len(), "durationMs": duration_ms }),
                                         );
-                                        if let Some(dir) = recorder.dir_display() {
-                                            let path = std::path::Path::new(&dir)
-                                                .join("frames")
-                                                .join(format!("visual_{}.html", telemetry::now_ms()));
-                                            let full = format!(
-                                                "<!doctype html><html><body style='margin:0;height:100vh;display:grid;place-items:center;background:#0f172a;font-family:Segoe UI,system-ui,sans-serif'>{html}</body></html>"
-                                            );
-                                            let _ = std::fs::write(path, full);
-                                        }
-                                        shared.log("ok", "Rendered live visual card (direct, 0 extra LLM calls)");
+                                        shared.log("ok", "Rendered live visual card (direct HTML)");
                                         (
                                             json!({
                                                 "ok": true,
                                                 "status": "rendered",
-                                                "direct": true,
+                                                "mode": "direct_html",
                                                 "durationMs": duration_ms,
                                                 "darkBg": dark_bg
                                             }),
                                             None,
                                         )
                                     }
-                                } else if !brief.is_empty() {
-                                    let shared_bg = Arc::clone(&shared);
-                                    let rec_bg = Arc::clone(&recorder);
-                                    let brief_owned = brief.to_string();
-                                    tokio::spawn(async move {
-                                        match visual_designer::generate_visual_html(&brief_owned, dark_bg).await {
-                                            Ok(html) => {
-                                                shared_bg.emit_fx(json!({
-                                                    "type": "visual_card",
-                                                    "html": html,
-                                                    "durationMs": duration_ms,
-                                                    "darkBg": dark_bg,
-                                                }));
-                                                rec_bg.record_event(
-                                                    "fx.visual_card",
-                                                    json!({ "direct": false, "prompt": brief_owned, "darkBg": dark_bg, "bytes": html.len(), "durationMs": duration_ms }),
-                                                );
-                                                if let Some(dir) = rec_bg.dir_display() {
-                                                    let path = std::path::Path::new(&dir)
-                                                        .join("frames")
-                                                        .join(format!("visual_{}.html", telemetry::now_ms()));
-                                                    let full = format!(
-                                                        "<!doctype html><html><body style='margin:0;height:100vh;display:grid;place-items:center;background:#0f172a;font-family:Segoe UI,system-ui,sans-serif'>{html}</body></html>"
-                                                    );
-                                                    let _ = std::fs::write(path, full);
-                                                }
-                                                shared_bg.log("ok", "Rendered live visual card (fallback designer)");
-                                            }
-                                            Err(e) => {
-                                                shared_bg.log("warn", format!("render_visual failed: {e}"));
-                                                rec_bg.record_event("fx.visual_error", json!({ "error": e }));
-                                            }
-                                        }
-                                    });
-                                    (
-                                        json!({
-                                            "ok": true,
-                                            "status": "rendering",
-                                            "direct": false,
-                                            "durationMs": duration_ms,
-                                            "note": "Fallback visual designer is generating the HTML/SVG card."
-                                        }),
-                                        None,
-                                    )
                                 } else {
                                     (
-                                        json!({ "ok": false, "error": "Provide 'html' (preferred) or 'prompt'." }),
+                                        json!({ "ok": false, "error": "Provide 'diagram' (preferred), 'prompt', or 'html'." }),
                                         None,
                                     )
                                 }

@@ -127,13 +127,17 @@ pub fn all_tools() -> Vec<ToolEntry> {
             declaration: || {
                 json!({
                     "name": "render_visual",
-                    "description": "Displays a sleek, animated HTML+CSS+SVG floating card directly on the user's screen (fits inside 600x430px, zero scrollbars, sandboxed). PREFERRED: pass self-contained `html` directly for instant zero-latency rendering (no extra model call; no <script>, no external URLs, use high-contrast text and inline <svg> with gradients/keyframes). Optionally pass `prompt` only as a fallback if you omit `html`.",
+                    "description": "Displays a sleek frosted visual card on screen. Always pick the lowest-token mode: (1) PREFERRED `diagram` JSON (~50 tokens, instant, 0 extra LLM call) for flowcharts, steps, comparisons, and callouts. (2) `prompt` (~15 tokens from you) for custom illustrations/scenes (e.g. rocket, icon, custom SVG), delegated to a cheap fast designer model. (3) `html` only as a last resort for tiny raw snippets.",
                     "parameters": {
                         "type": "OBJECT",
                         "properties": {
-                            "html": { "type": "STRING", "description": "PREFERRED: Self-contained HTML+CSS+SVG snippet (starts with <style> or <div>, fits 600x430px, overflow:hidden, NO <script> or external URLs)." },
-                            "prompt": { "type": "STRING", "description": "Optional fallback design brief used only when `html` is omitted." },
-                            "darkBg": { "type": "BOOLEAN", "description": "Optional card theme override (true=dark glass, false=light glass; auto-detected from screen if omitted)." },
+                            "diagram": {
+                                "type": "OBJECT",
+                                "description": "PREFERRED (~50 tokens, instant): { type: 'flowchart'|'steps'|'comparison'|'callout', title?, nodes?: [str|{label,sub?,color?}], items?: [str|{label,sub?}], left?: {heading,points:[str]}, right?: {heading,points:[str]}, badge?, body? }"
+                            },
+                            "prompt": { "type": "STRING", "description": "For custom illustrations/SVG scenes (e.g. 'animated SVG rocket launching'). Delegated to a cheap fast designer model." },
+                            "html": { "type": "STRING", "description": "Optional tiny raw HTML/SVG snippet override (avoid large markup)." },
+                            "darkBg": { "type": "BOOLEAN", "description": "Optional theme override (auto-detected from screen if omitted)." },
                             "durationMs": { "type": "INTEGER", "description": "Optional auto-fade duration in ms (3000-30000, default 12000)." }
                         }
                     }
@@ -677,7 +681,7 @@ pub fn build_system_prompt() -> String {
                 - Once the video/goal is visibly done in the returned screenshot, give ONE concise confirmation to the user! \
              4. Never claim success if `ok` is false or the screenshot does not clearly show the goal completed. \
              5. SAFETY: Before calling `run_computer_task`, REFUSE requests to open explicit/adult/NSFW, illegal, or malware websites — reply briefly and politely without navigating there. \
-             When the user asks to explain, draw an illustration (like a rocket/icon/curve), or show a flowchart/diagram on screen, ALWAYS call `render_visual(html)` directly with clean, self-contained HTML+CSS+SVG (fits 600x430px, no <script>, no external URLs) for instant rendering!"
+             When showing a flowchart, steps, comparison, or callout, ALWAYS call `render_visual(diagram={...})` (~50 tokens, instant). For custom illustrations (like a rocket or scene), call `render_visual(prompt=...)` so the cheap designer model draws it — do NOT write large raw HTML yourself!"
                 .to_string(),
         );
     } else if !is_enabled("launch_app") && !is_enabled("set_window_state") && !is_enabled("inspect_uia") {
