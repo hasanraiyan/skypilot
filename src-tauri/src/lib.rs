@@ -507,6 +507,13 @@ pub fn run() {
                 .build(app)?;
 
             if let Some(main_win) = app.get_webview_window("main") {
+                if let Ok(Some(mon)) = app.primary_monitor() {
+                    let scale = mon.scale_factor();
+                    let phys_w = (448.0 * scale).round() as i32;
+                    let x = mon.position().x + ((mon.size().width as i32 - phys_w) / 2);
+                    let y = mon.position().y + (12.0 * scale).round() as i32;
+                    let _ = main_win.set_position(tauri::PhysicalPosition::new(x, y));
+                }
                 if let Ok(hwnd) = main_win.hwnd() {
                     use windows::Win32::Foundation::HWND;
                     use windows::Win32::UI::WindowsAndMessaging::{
@@ -521,6 +528,7 @@ pub fn run() {
                         shared_for_setup.log("warn", "Could not exclude pill from screenshots");
                     }
                 }
+                let _ = main_win.show();
             }
 
             // Spawn transparent click-through full-screen FX overlay (excluded from screenshots!)

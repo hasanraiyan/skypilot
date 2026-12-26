@@ -15,14 +15,15 @@
         "label": "main",
         "title": "SkyPilot",
         "width": 448,
-        "height": 68,
+        "height": 96,
         "minWidth": 448,
         "minHeight": 68,
         "resizable": false,
         "alwaysOnTop": true,
         "decorations": false,
         "transparent": true,
-        "center": true,
+        "center": false,
+        "visible": false,
         "shadow": false
       }
     ],
