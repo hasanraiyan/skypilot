@@ -118,6 +118,10 @@ impl SharedState {
         }
     }
 
+    pub fn app_handle(&self) -> Option<AppHandle> {
+        self.inner.lock().ok().and_then(|g| g.app_handle.clone())
+    }
+
     /// Temporarily makes the floating pill window click-through so AI clicks at top-center
     /// pass straight through to the app behind it (Chrome tabs, YouTube headers, titlebars).
     pub fn set_pill_click_through(&self, ignore: bool) {

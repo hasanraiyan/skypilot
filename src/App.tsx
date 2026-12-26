@@ -9,6 +9,7 @@ import {
 } from "@tauri-apps/api/window";
 import { isRegistered, register, unregister } from "@tauri-apps/plugin-global-shortcut";
 import type { MicTestResult, StateSnapshot } from "./types";
+import { SkyPilotAvatar } from "./components/SkyPilotAvatar";
 
 const HOTKEY_CANDIDATES = [
   { accel: "CommandOrControl+Shift+Space", label: "Ctrl+Shift+Space" },
@@ -21,6 +22,8 @@ export default function App() {
   const [isFocused, setIsFocused] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const collapseTimer = useRef<number | null>(null);
+  const expandedRef = useRef(false);
+  expandedRef.current = expanded;
   const [prompt, setPrompt] = useState("");
   const [state, setState] = useState<StateSnapshot>({
     status: "idle",
@@ -37,6 +40,12 @@ export default function App() {
   const [liveScreen, setLiveScreen] = useState(true);
   const [showInRecording, setShowInRecording] = useState(false);
   const [recordVideo, setRecordVideo] = useState(false);
+  const [avatarEnabled, setAvatarEnabled] = useState<boolean>(() => {
+    const saved = window.localStorage.getItem("skypilot.avatarEnabled");
+    return saved === null ? true : saved === "true";
+  });
+  const avatarEnabledRef = useRef(avatarEnabled);
+  avatarEnabledRef.current = avatarEnabled;
   const [userContext, setUserContext] = useState("");
   const [ctxSaved, setCtxSaved] = useState(false);
   const [panelTab, setPanelTab] = useState<"settings" | "sessions">("settings");
@@ -67,19 +76,31 @@ export default function App() {
   const [micLevel, setMicLevel] = useState(0);
   const [micTesting, setMicTesting] = useState(false);
   const [micResult, setMicResult] = useState<MicTestResult | null>(null);
+  const [bridgeProfiles, setBridgeProfiles] = useState<string[]>([]);
+  const [extensionPath, setExtensionPath] = useState("");
+  const [pathCopied, setPathCopied] = useState(false);
+  const [confirmReq, setConfirmReq] = useState<{
+    id: string;
+    summary: string;
+    reason: string;
+  } | null>(null);
+  const [alwaysAllowSession, setAlwaysAllowSession] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [hotkeyLabel, setHotkeyLabel] = useState("Ctrl+Shift+Space");
 
   const PILL_W = 448;
   const PILL_H = 68;
+  const AVATAR_PILL_H = 96;
+  const CONFIRM_H = 212;
   const PANEL_H = 560;
 
-  const resizeForMode = useCallback(async (mode: "pill" | "panel", dockTop = false) => {
+  const resizeForMode = useCallback(async (mode: "pill" | "confirm" | "panel", dockTop = false) => {
     try {
       const win = getCurrentWindow();
       const [pos, mon] = await Promise.all([win.outerPosition(), currentMonitor()]);
       const scale = mon?.scaleFactor || 1;
-      const targetH = mode === "panel" ? PANEL_H : PILL_H;
+      const collapsedH = avatarEnabledRef.current ? AVATAR_PILL_H : PILL_H;
+      const targetH = mode === "panel" ? PANEL_H : mode === "confirm" ? CONFIRM_H : collapsedH;
 
       if (dockTop && mon) {
         const physW = Math.round(PILL_W * scale);
@@ -127,13 +148,13 @@ export default function App() {
 
   const scheduleCollapse = useCallback(() => {
     clearCollapseTimer();
-    if (expanded || isFocused || prompt.trim().length > 0) {
+    if (expanded || confirmReq || isFocused || prompt.trim().length > 0) {
       return;
     }
     collapseTimer.current = window.setTimeout(() => {
       setCollapsed(true);
     }, 650);
-  }, [clearCollapseTimer, expanded, isFocused, prompt]);
+  }, [clearCollapseTimer, confirmReq, expanded, isFocused, prompt]);
 
   const toggleExpanded = useCallback(
     async (force?: boolean) => {
@@ -146,11 +167,13 @@ export default function App() {
         invoke<string[]>("list_mics").then(setMics).catch(() => {});
         invoke<string[]>("list_speakers").then(setSpeakers).catch(() => {});
         invoke<typeof sessions>("list_sessions").then(setSessions).catch(() => {});
+        invoke<string[]>("get_browser_bridge_status").then(setBridgeProfiles).catch(() => {});
+        invoke<string>("get_chrome_extension_path").then(setExtensionPath).catch(() => {});
       } else {
-        await resizeForMode("pill");
+        await resizeForMode(confirmReq ? "confirm" : "pill");
       }
     },
-    [clearCollapseTimer, expanded, resizeForMode],
+    [clearCollapseTimer, confirmReq, expanded, resizeForMode],
   );
 
   useEffect(() => {
@@ -160,6 +183,8 @@ export default function App() {
     invoke<boolean>("get_video_recording_enabled").then(setRecordVideo).catch(() => {});
     invoke<string[]>("list_mics").then(setMics).catch(() => {});
     invoke<string[]>("list_speakers").then(setSpeakers).catch(() => {});
+    invoke<string[]>("get_browser_bridge_status").then(setBridgeProfiles).catch(() => {});
+    invoke<string>("get_chrome_extension_path").then(setExtensionPath).catch(() => {});
     resizeForMode("pill", true);
 
     const onKeyDown = (e: KeyboardEvent) => {
@@ -174,6 +199,16 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (!expanded || panelTab !== "settings") return;
+    const poll = () => {
+      invoke<string[]>("get_browser_bridge_status").then(setBridgeProfiles).catch(() => {});
+    };
+    poll();
+    const timer = window.setInterval(poll, 2000);
+    return () => window.clearInterval(timer);
+  }, [expanded, panelTab]);
+
+  useEffect(() => {
     let cancelled = false;
     let boundHotkey: string | null = null;
     const unlistenPromise = listen<StateSnapshot>("skypilot://state", (event) => {
@@ -181,6 +216,26 @@ export default function App() {
     });
     const unlistenMicPromise = listen<number>("skypilot://mic-level", (event) => {
       setMicLevel(event.payload);
+    });
+    const unlistenConfirmPromise = listen<{
+      id: string;
+      summary: string;
+      reason: string;
+    } | null>("skypilot://confirm", async (event) => {
+      const req = event.payload;
+      setConfirmReq(req);
+      setAlwaysAllowSession(false);
+      if (req) {
+        clearCollapseTimer();
+        setCollapsed(false);
+        const win = getCurrentWindow();
+        await win.show().catch(() => {});
+        if (!expandedRef.current) {
+          await resizeForMode("confirm");
+        }
+      } else if (!expandedRef.current) {
+        await resizeForMode("pill");
+      }
     });
 
     (async () => {
@@ -220,9 +275,37 @@ export default function App() {
       clearCollapseTimer();
       unlistenPromise.then((fn) => fn());
       unlistenMicPromise.then((fn) => fn());
+      unlistenConfirmPromise.then((fn) => fn());
       if (boundHotkey) unregister(boundHotkey).catch(() => {});
     };
   }, [clearCollapseTimer, resizeForMode]);
+
+  const handleConfirmDecision = async (allow: boolean) => {
+    if (!confirmReq) return;
+    const req = confirmReq;
+    const always = allow && alwaysAllowSession;
+    setConfirmReq(null);
+    setAlwaysAllowSession(false);
+    if (!expanded) {
+      await resizeForMode("pill");
+    }
+    invoke<boolean>("resolve_confirmation", {
+      id: req.id,
+      allow,
+      alwaysAllowSession: always,
+    }).catch(() => {});
+  };
+
+  const handleCopyExtensionPath = async () => {
+    if (!extensionPath) return;
+    try {
+      await navigator.clipboard.writeText(extensionPath);
+      setPathCopied(true);
+      window.setTimeout(() => setPathCopied(false), 1800);
+    } catch {
+      setError("Could not copy path to clipboard.");
+    }
+  };
 
   const handleActionClick = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -701,6 +784,53 @@ export default function App() {
             </div>
 
             <div className="oneui-group">
+              <div className="bridge-head">
+                <div className="oneui-label">Chrome Extension Bridge</div>
+                <span
+                  className={`bridge-badge ${bridgeProfiles.length > 0 ? "connected" : "disconnected"}`}
+                >
+                  <span className="bridge-dot" />
+                  {bridgeProfiles.length > 0
+                    ? `Connected: ${bridgeProfiles.join(", ")}`
+                    : "Disconnected"}
+                </span>
+              </div>
+              <div className="bridge-path-row">
+                <code className="bridge-path" title={extensionPath}>
+                  {extensionPath || "%LOCALAPPDATA%\\SkyPilot\\chrome-extension"}
+                </code>
+                <button
+                  className="oneui-btn-ghost"
+                  disabled={!extensionPath}
+                  onClick={handleCopyExtensionPath}
+                >
+                  {pathCopied ? "Copied" : "Copy Path"}
+                </button>
+              </div>
+              <div className="bridge-actions">
+                <button
+                  className="oneui-btn-primary"
+                  onClick={() =>
+                    invoke("open_chrome_extensions_page").catch((err) => setError(String(err)))
+                  }
+                >
+                  Open chrome://extensions
+                </button>
+                <button
+                  className="oneui-btn-ghost"
+                  onClick={() =>
+                    invoke("open_chrome_extension_folder").catch((err) => setError(String(err)))
+                  }
+                >
+                  Open Folder
+                </button>
+              </div>
+              <div className="oneui-hint">
+                Enable Developer Mode → Load unpacked → paste folder path above.
+              </div>
+            </div>
+
+            <div className="oneui-group">
               <div className="oneui-label">About you</div>
               <textarea
                 className="oneui-field"
@@ -786,6 +916,23 @@ export default function App() {
 
               <label className="oneui-toggle-row">
                 <div className="oneui-toggle-text">
+                  <span>Sakura avatar orb</span>
+                  <small>Animated SVG companion when collapsed</small>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={avatarEnabled}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    setAvatarEnabled(next);
+                    window.localStorage.setItem("skypilot.avatarEnabled", String(next));
+                  }}
+                />
+                <span className="oneui-switch" />
+              </label>
+
+              <label className="oneui-toggle-row">
+                <div className="oneui-toggle-text">
                   <span>Show in screen recordings</span>
                   <small>Reveal pill &amp; FX in OBS / Snipping Tool</small>
                 </div>
@@ -812,8 +959,46 @@ export default function App() {
         </div>
       )}
 
+      {confirmReq && (
+        <div className="confirm-pill" role="alertdialog" aria-label="Action confirmation">
+          <div className="confirm-head">
+            <span className="confirm-badge">Confirm risky action</span>
+            <span className="confirm-reason">{confirmReq.reason}</span>
+          </div>
+          <div className="confirm-summary" title={confirmReq.summary}>
+            {confirmReq.summary}
+          </div>
+          <div className="confirm-controls">
+            <label className="confirm-check">
+              <input
+                type="checkbox"
+                checked={alwaysAllowSession}
+                onChange={(e) => setAlwaysAllowSession(e.target.checked)}
+              />
+              <span>Always allow this session</span>
+            </label>
+            <div className="confirm-btns">
+              <button
+                type="button"
+                className="oneui-btn-ghost"
+                onClick={() => handleConfirmDecision(false)}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="oneui-btn-primary"
+                onClick={() => handleConfirmDecision(true)}
+              >
+                Allow
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       <form
-        className={`morph-pill ${isOpen ? "open" : ""} ${state.status} ${state.activity}`}
+        className={`morph-pill ${isOpen ? "open" : ""} ${avatarEnabled ? "has-avatar" : ""} ${state.status} ${state.activity}`}
         onMouseEnter={() => expandToPill(false)}
         onMouseLeave={scheduleCollapse}
         onClick={() => {
@@ -827,9 +1012,13 @@ export default function App() {
         data-tauri-drag-region
       >
         <div className="orb-logo">
-          <svg width="21" height="21" viewBox="0 0 24 24" fill="currentColor">
-            <path d="M21.4 2.6a1 1 0 0 0-1-.22L3.2 8.75a1 1 0 0 0-.04 1.87l7.17 2.87 2.87 7.17a1 1 0 0 0 1.87-.04l6.37-17.2a1 1 0 0 0-.04-.82Z" />
-          </svg>
+          {avatarEnabled ? (
+            <SkyPilotAvatar activity={state.activity} size={76} />
+          ) : (
+            <svg width="21" height="21" viewBox="0 0 24 24" fill="currentColor">
+              <path d="M21.4 2.6a1 1 0 0 0-1-.22L3.2 8.75a1 1 0 0 0-.04 1.87l7.17 2.87 2.87 7.17a1 1 0 0 0 1.87-.04l6.37-17.2a1 1 0 0 0-.04-.82Z" />
+            </svg>
+          )}
         </div>
 
         <div className="pill-content" data-tauri-drag-region>

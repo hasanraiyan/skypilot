@@ -1,4 +1,4 @@
-use crate::policy;
+use crate::{policy, uia, windows_api};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -152,7 +152,44 @@ pub fn connected_profiles() -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Sends a command to a connected Chrome extension (matching `profile` case-insensitively if provided).
+/// Detects the active Chromium window's browser profile name via UIA.
+pub fn active_window_browser_profile() -> Option<String> {
+    let win = windows_api::get_active_window()?;
+    uia::detect_browser_profile(win.hwnd, &win.process_name, &win.title)
+}
+
+/// Resolves which connected profile to route a command to:
+/// 1. Explicit `preferred` profile (if non-empty) wins.
+/// 2. Otherwise match `active_detected` against `connected` (case-insensitive exact, then substring).
+/// 3. Otherwise fall back to the first connected profile.
+pub fn resolve_target_profile(
+    preferred: Option<&str>,
+    active_detected: Option<&str>,
+    connected: &[String],
+) -> Option<String> {
+    if connected.is_empty() {
+        return None;
+    }
+    if let Some(want) = preferred.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(want.to_string());
+    }
+    if let Some(det) = active_detected.map(str::trim).filter(|s| !s.is_empty()) {
+        let dl = det.to_lowercase();
+        if let Some(exact) = connected.iter().find(|c| c.to_lowercase() == dl) {
+            return Some(exact.clone());
+        }
+        if let Some(sub) = connected.iter().find(|c| {
+            let cl = c.to_lowercase();
+            cl.contains(&dl) || dl.contains(&cl)
+        }) {
+            return Some(sub.clone());
+        }
+    }
+    connected.first().cloned()
+}
+
+/// Sends a command to a connected Chrome extension (matching `profile` case-insensitively if provided,
+/// otherwise matching the active Chrome window's detected profile before falling back to the first connected).
 pub async fn send_command(
     profile: Option<&str>,
     cmd: &str,
@@ -179,6 +216,13 @@ pub async fn send_command(
         }
     }
 
+    let explicit = profile.map(str::trim).filter(|s| !s.is_empty());
+    let detected = if explicit.is_none() {
+        active_window_browser_profile()
+    } else {
+        None
+    };
+
     let st = state();
     let tx = {
         let clients = st
@@ -188,11 +232,14 @@ pub async fn send_command(
         if clients.is_empty() {
             return Err("No SkyPilot Chrome Extension connected.".to_string());
         }
-        let target = if let Some(want) = profile.map(str::trim).filter(|s| !s.is_empty()) {
+        let connected: Vec<String> = clients.values().map(|c| c.profile.clone()).collect();
+        let resolved = resolve_target_profile(explicit, detected.as_deref(), &connected);
+        let target = if let Some(ref want) = resolved {
             let wl = want.to_lowercase();
-            clients
-                .values()
-                .find(|c| c.profile.to_lowercase() == wl || c.profile.to_lowercase().contains(&wl))
+            clients.values().find(|c| {
+                let cl = c.profile.to_lowercase();
+                cl == wl || cl.contains(&wl) || wl.contains(&cl)
+            })
         } else {
             clients.values().next()
         };
@@ -200,7 +247,7 @@ pub async fn send_command(
             let avail: Vec<&str> = clients.values().map(|c| c.profile.as_str()).collect();
             return Err(format!(
                 "Chrome profile '{}' not connected (connected: {}).",
-                profile.unwrap_or(""),
+                resolved.as_deref().unwrap_or(""),
                 avail.join(", ")
             ));
         };
@@ -245,5 +292,39 @@ mod tests {
     #[test]
     fn bridge_starts_with_no_clients() {
         assert!(connected_profiles().is_empty() || !connected_profiles().is_empty());
+    }
+
+    #[test]
+    fn profile_routing_prefers_explicit_then_active_window_then_first() {
+        let connected = vec!["work".to_string(), "Raiyan".to_string()];
+
+        // Empty connected list returns None.
+        assert_eq!(resolve_target_profile(None, Some("Raiyan"), &[]), None);
+
+        // Explicit profile wins over detected active window.
+        assert_eq!(
+            resolve_target_profile(Some("work"), Some("Raiyan Hasan"), &connected).as_deref(),
+            Some("work")
+        );
+
+        // Active window profile matches case-insensitive substring (both directions).
+        assert_eq!(
+            resolve_target_profile(None, Some("Raiyan Hasan"), &connected).as_deref(),
+            Some("Raiyan")
+        );
+        assert_eq!(
+            resolve_target_profile(None, Some("rai"), &connected).as_deref(),
+            Some("Raiyan")
+        );
+
+        // Unmatched or missing detected profile falls back to first connected.
+        assert_eq!(
+            resolve_target_profile(None, Some("Guest"), &connected).as_deref(),
+            Some("work")
+        );
+        assert_eq!(
+            resolve_target_profile(None, None, &connected).as_deref(),
+            Some("work")
+        );
     }
 }

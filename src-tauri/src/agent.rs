@@ -11,6 +11,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tauri::Emitter;
 use tokio::sync::mpsc;
 use tokio_tungstenite::{connect_async, tungstenite::Message};
 
@@ -821,6 +822,50 @@ fn execute_tool(
                 },
                 None => (json!({ "ok": false, "error": format!("Folder '{name}' not allowed (use desktop/downloads/documents/pictures)") }), None),
             }
+        }
+        "set_avatar_emotion" => {
+            const ALLOWED: &[&str] = &["neutral", "happy", "thinking", "surprised", "shy", "sad"];
+            let emotion = args
+                .get("emotion")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_lowercase();
+            if !ALLOWED.contains(&emotion.as_str()) {
+                return (
+                    json!({ "ok": false, "error": format!("Invalid emotion '{emotion}'") }),
+                    None,
+                );
+            }
+            if let Some(app) = state.app_handle() {
+                let _ = app.emit(
+                    "skypilot://avatar",
+                    json!({ "type": "emotion", "emotion": emotion }),
+                );
+            }
+            (json!({ "ok": true, "emotion": emotion }), None)
+        }
+        "trigger_avatar_reaction" => {
+            const ALLOWED: &[&str] = &["blink", "wave", "thumbs_up", "think", "bow", "nod"];
+            let reaction = args
+                .get("reaction")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_lowercase();
+            if !ALLOWED.contains(&reaction.as_str()) {
+                return (
+                    json!({ "ok": false, "error": format!("Invalid reaction '{reaction}'") }),
+                    None,
+                );
+            }
+            if let Some(app) = state.app_handle() {
+                let _ = app.emit(
+                    "skypilot://avatar",
+                    json!({ "type": "reaction", "reaction": reaction }),
+                );
+            }
+            (json!({ "ok": true, "reaction": reaction }), None)
         }
         _ => (json!({ "ok": false, "error": format!("Unknown tool: {name}") }), None),
     }

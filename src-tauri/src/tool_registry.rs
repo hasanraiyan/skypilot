@@ -51,6 +51,9 @@ pub const ACTIVE_TOOLS: &[&str] = &[
     // Zero-GUI instant OS fast-paths
     "media_key",
     "open_folder",
+    // Non-blocking Sakura avatar expressions & reactions
+    "set_avatar_emotion",
+    "trigger_avatar_reaction",
 ];
 
 /// Returns true only if `name` is currently registered in `ACTIVE_TOOLS`.
@@ -564,6 +567,48 @@ pub fn all_tools() -> Vec<ToolEntry> {
                 })
             },
         },
+        ToolEntry {
+            name: "set_avatar_emotion",
+            group: ToolGroup::System,
+            declaration: || {
+                json!({
+                    "name": "set_avatar_emotion",
+                    "description": "Sets the SkyPilot Sakura avatar's facial emotion immediately (non-blocking, zero latency). Use naturally to match the tone of your reply.",
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "emotion": {
+                                "type": "STRING",
+                                "description": "One of: neutral, happy, thinking, surprised, shy, sad.",
+                                "enum": ["neutral", "happy", "thinking", "surprised", "shy", "sad"]
+                            }
+                        },
+                        "required": ["emotion"]
+                    }
+                })
+            },
+        },
+        ToolEntry {
+            name: "trigger_avatar_reaction",
+            group: ToolGroup::System,
+            declaration: || {
+                json!({
+                    "name": "trigger_avatar_reaction",
+                    "description": "Triggers a brief expressive gesture/reaction on the SkyPilot Sakura avatar (non-blocking, zero latency).",
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "reaction": {
+                                "type": "STRING",
+                                "description": "One of: blink, wave, thumbs_up, think, bow, nod.",
+                                "enum": ["blink", "wave", "thumbs_up", "think", "bow", "nod"]
+                            }
+                        },
+                        "required": ["reaction"]
+                    }
+                })
+            },
+        },
     ]
 }
 
@@ -657,7 +702,7 @@ mod tests {
     #[test]
     fn all_tools_have_unique_names() {
         let tools = all_tools();
-        assert_eq!(tools.len(), 30);
+        assert_eq!(tools.len(), 32);
         let mut seen = HashSet::new();
         for t in &tools {
             assert!(seen.insert(t.name), "Duplicate tool name: {}", t.name);
@@ -670,7 +715,7 @@ mod tests {
     fn active_declarations_match_async_dual_brain_six() {
         let payload = active_declarations();
         let decls = payload[0]["functionDeclarations"].as_array().unwrap();
-        assert_eq!(decls.len(), 9);
+        assert_eq!(decls.len(), 11);
         let names: HashSet<&str> = decls.iter().map(|d| d["name"].as_str().unwrap()).collect();
         for expected in [
             "capture_screen",
@@ -682,6 +727,8 @@ mod tests {
             "wait_for_change",
             "media_key",
             "open_folder",
+            "set_avatar_emotion",
+            "trigger_avatar_reaction",
         ] {
             assert!(names.contains(expected), "Missing active tool: {expected}");
         }
@@ -693,7 +740,7 @@ mod tests {
     #[test]
     fn summary_mentions_counts_and_groups() {
         let s = active_summary();
-        assert!(s.starts_with("9/30 tools registered"));
+        assert!(s.starts_with("11/32 tools registered"));
         assert!(s.contains("vision:capture_screen"));
         assert!(s.contains("vision:render_visual"));
         assert!(s.contains("vision:run_computer_task"));
@@ -701,5 +748,7 @@ mod tests {
         assert!(s.contains("system:wait_for_change"));
         assert!(s.contains("system:media_key"));
         assert!(s.contains("apps:open_folder"));
+        assert!(s.contains("system:set_avatar_emotion"));
+        assert!(s.contains("system:trigger_avatar_reaction"));
     }
 }

@@ -1,6 +1,6 @@
 use crate::{
-    browser_bridge, capture, credentials, input, loop_guard, overlay, policy, privacy, recipes,
-    session_recorder, state::SharedState, uia, vision_policy, windows_api,
+    browser_bridge, capture, confirm, credentials, input, loop_guard, overlay, policy, privacy,
+    recipes, session_recorder, state::SharedState, uia, vision_policy, windows_api,
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -495,6 +495,28 @@ pub async fn run_computer_task(
         return res;
     }
 
+    let goal_risk = confirm::assess_goal_risk(goal);
+    let mut goal_confirmed = false;
+    if goal_risk.risky {
+        let reason = goal_risk
+            .reason
+            .unwrap_or_else(|| "Potentially destructive or irreversible action".to_string());
+        match confirm::request_confirmation(shared, goal, &reason).await {
+            Ok(true) => {
+                goal_confirmed = true;
+            }
+            _ => {
+                let res = json!({
+                    "ok": false,
+                    "cancelled": true,
+                    "error": format!("Cancelled by user confirmation gate: {reason}")
+                });
+                set_prog("cancelled", 0, "cancelled by user".to_string(), Some(res.clone()));
+                return res;
+            }
+        }
+    }
+
     let task_start = Instant::now();
 
     // Fast-path OS/browser actions: execute volume/media, allowlisted folders, and direct URLs in <50ms with 0 LLM calls!
@@ -794,6 +816,29 @@ pub async fn run_computer_task(
         set_prog("running", step, format!("{kind}: {reason}"), None);
         shared.log("info", format!("CU[{step}] [{used_model}] ({latency_ms}ms) → {kind} {action}"));
         recorder.record_event("cu.action", json!({ "step": step, "model": used_model, "latencyMs": latency_ms, "action": action }));
+
+        if !goal_confirmed {
+            let act_risk = confirm::assess_action_risk(&kind, &action);
+            if act_risk.risky {
+                let risk_reason = act_risk
+                    .reason
+                    .unwrap_or_else(|| "Potentially destructive action".to_string());
+                let summary = format!("{kind}: {}", action.get("text").or_else(|| action.get("reason")).and_then(|v| v.as_str()).unwrap_or(&kind));
+                match confirm::request_confirmation(shared, &summary, &risk_reason).await {
+                    Ok(true) => {}
+                    _ => {
+                        let res = json!({
+                            "ok": false,
+                            "cancelled": true,
+                            "error": format!("Cancelled by user confirmation gate: {risk_reason}"),
+                            "steps": step
+                        });
+                        set_prog("cancelled", step, "cancelled by user".to_string(), Some(res.clone()));
+                        return res;
+                    }
+                }
+            }
+        }
 
         let pre_thumb = frame.thumb;
         let ai_wait_ms = action
@@ -1335,7 +1380,23 @@ pub async fn run_computer_task(
                 }
             }
             "browser_list_tabs" | "browser_navigate" | "browser_click" | "browser_type" | "browser_read_page" => {
-                let profile = action.get("profile").and_then(|v| v.as_str());
+                let explicit_profile = action
+                    .get("profile")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let detected_profile = if explicit_profile.is_none() {
+                    browser_bridge::active_window_browser_profile()
+                } else {
+                    None
+                };
+                let connected = browser_bridge::connected_profiles();
+                let resolved_profile = browser_bridge::resolve_target_profile(
+                    explicit_profile,
+                    detected_profile.as_deref(),
+                    &connected,
+                );
+                let profile = explicit_profile.or(resolved_profile.as_deref());
                 let (cmd, params) = match kind.as_str() {
                     "browser_list_tabs" => ("list_tabs", json!({})),
                     "browser_navigate" => (

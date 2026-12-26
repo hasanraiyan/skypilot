@@ -3,6 +3,7 @@ mod audio;
 mod browser_bridge;
 mod capture;
 mod computer_agent;
+mod confirm;
 mod credentials;
 mod input;
 mod loop_guard;
@@ -55,6 +56,91 @@ fn get_browser_bridge_status() -> Vec<String> {
     browser_bridge::connected_profiles()
 }
 
+fn chrome_extension_target_dir() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    Some(std::path::PathBuf::from(base).join("SkyPilot").join("chrome-extension"))
+}
+
+fn ensure_chrome_extension_bundled(app: &tauri::AppHandle) -> Result<std::path::PathBuf, String> {
+    let target = chrome_extension_target_dir()
+        .ok_or_else(|| "LOCALAPPDATA environment variable unavailable.".to_string())?;
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(res_dir) = app.path().resource_dir() {
+        candidates.push(res_dir.join("chrome-extension"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("chrome-extension"));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("chrome-extension"));
+        if let Some(parent) = cwd.parent() {
+            candidates.push(parent.join("chrome-extension"));
+        }
+    }
+
+    let source = candidates
+        .into_iter()
+        .find(|p| p.join("manifest.json").is_file());
+
+    std::fs::create_dir_all(&target).map_err(|e| format!("Failed to create extension dir: {e}"))?;
+    if let Some(src) = source {
+        let same_dir = std::fs::canonicalize(&src).ok() == std::fs::canonicalize(&target).ok();
+        if !same_dir {
+            for entry in std::fs::read_dir(&src).map_err(|e| e.to_string())? {
+                let Ok(entry) = entry else { continue };
+                let path = entry.path();
+                if path.is_file() {
+                    if let Some(name) = path.file_name() {
+                        let _ = std::fs::copy(&path, target.join(name));
+                    }
+                }
+            }
+        }
+    }
+    Ok(target)
+}
+
+#[tauri::command]
+fn get_chrome_extension_path() -> Result<String, String> {
+    let target = chrome_extension_target_dir()
+        .ok_or_else(|| "LOCALAPPDATA environment variable unavailable.".to_string())?;
+    Ok(target.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn open_chrome_extension_folder() -> Result<(), String> {
+    let target = chrome_extension_target_dir()
+        .ok_or_else(|| "LOCALAPPDATA environment variable unavailable.".to_string())?;
+    std::fs::create_dir_all(&target).map_err(|e| format!("Failed to create extension dir: {e}"))?;
+    Command::new("explorer.exe")
+        .arg(&target)
+        .spawn()
+        .map_err(|e| format!("Could not open extension folder: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+fn open_chrome_extensions_page() -> Result<(), String> {
+    if Command::new("chrome.exe").arg("chrome://extensions").spawn().is_ok() {
+        return Ok(());
+    }
+    if Command::new("cmd")
+        .args(["/C", "start", "", "chrome", "chrome://extensions"])
+        .spawn()
+        .is_ok()
+    {
+        return Ok(());
+    }
+    open_chrome_extension_folder()
+}
+
+#[tauri::command]
+fn resolve_confirmation(id: String, allow: bool, always_allow_session: bool) -> bool {
+    confirm::resolve(&id, allow, always_allow_session)
+}
+
 #[tauri::command]
 fn get_state(ctx: State<'_, AppCtx>) -> StateSnapshot {
     ctx.shared.snapshot()
@@ -62,6 +148,7 @@ fn get_state(ctx: State<'_, AppCtx>) -> StateSnapshot {
 
 #[tauri::command]
 fn start_session(ctx: State<'_, AppCtx>) -> StateSnapshot {
+    confirm::reset_session();
     ctx.shared
         .transition(SessionStatus::Active, Some("User started session".to_string()), None);
     ctx.shared.snapshot()
@@ -76,6 +163,7 @@ fn pause_session(ctx: State<'_, AppCtx>) -> StateSnapshot {
 
 #[tauri::command]
 fn stop_session(ctx: State<'_, AppCtx>) -> StateSnapshot {
+    confirm::reset_session();
     ctx.live.stop();
     input::restore_system_cursor();
     ctx.shared.emit_fx(serde_json::json!({ "type": "active", "on": false }));
@@ -481,6 +569,17 @@ pub fn run() {
             }
 
             shared_for_setup.log("info", "SkyPilot ready (Medium Integrity / UIPI respected)");
+            match ensure_chrome_extension_bundled(app.handle()) {
+                Ok(ext_dir) => {
+                    shared_for_setup.log(
+                        "ok",
+                        format!("Chrome Extension ready at {}", ext_dir.to_string_lossy()),
+                    );
+                }
+                Err(e) => {
+                    shared_for_setup.log("warn", format!("Chrome Extension sync skipped: {e}"));
+                }
+            }
             browser_bridge::start_server();
             shared_for_setup.log("info", "Chrome Extension bridge listening on ws://127.0.0.1:39420");
             input::force_restore_system_cursor();
@@ -489,6 +588,10 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_state,
             get_browser_bridge_status,
+            get_chrome_extension_path,
+            open_chrome_extension_folder,
+            open_chrome_extensions_page,
+            resolve_confirmation,
             start_session,
             pause_session,
             stop_session,
