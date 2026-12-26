@@ -127,14 +127,15 @@ pub fn all_tools() -> Vec<ToolEntry> {
             declaration: || {
                 json!({
                     "name": "render_visual",
-                    "description": "HeyClicky / Keynote quality live visual generator: spawns a dedicated design model (gemini-2.5-flash) to render a gorgeous, animated HTML+CSS+SVG floating card in the center of the user's screen. ALWAYS use this for illustrations (rockets, scenes, icons), flowcharts, concept explainers, or diagrams — much higher quality than raw draw_on_screen shapes!",
+                    "description": "Displays a sleek, animated HTML+CSS+SVG floating card directly on the user's screen (fits inside 600x430px, zero scrollbars, sandboxed). PREFERRED: pass self-contained `html` directly for instant zero-latency rendering (no extra model call; no <script>, no external URLs, use high-contrast text and inline <svg> with gradients/keyframes). Optionally pass `prompt` only as a fallback if you omit `html`.",
                     "parameters": {
                         "type": "OBJECT",
                         "properties": {
-                            "prompt": { "type": "STRING", "description": "Detailed visual design brief (e.g. 'Detailed colorful animated SVG rocket launching with glowing gradients and flames', 'Sleek dark-glass API flow diagram: Client -> Server -> Database -> Response')." },
+                            "html": { "type": "STRING", "description": "PREFERRED: Self-contained HTML+CSS+SVG snippet (starts with <style> or <div>, fits 600x430px, overflow:hidden, NO <script> or external URLs)." },
+                            "prompt": { "type": "STRING", "description": "Optional fallback design brief used only when `html` is omitted." },
+                            "darkBg": { "type": "BOOLEAN", "description": "Optional card theme override (true=dark glass, false=light glass; auto-detected from screen if omitted)." },
                             "durationMs": { "type": "INTEGER", "description": "Optional auto-fade duration in ms (3000-30000, default 12000)." }
-                        },
-                        "required": ["prompt"]
+                        }
                     }
                 })
             },
@@ -676,7 +677,7 @@ pub fn build_system_prompt() -> String {
                 - Once the video/goal is visibly done in the returned screenshot, give ONE concise confirmation to the user! \
              4. Never claim success if `ok` is false or the screenshot does not clearly show the goal completed. \
              5. SAFETY: Before calling `run_computer_task`, REFUSE requests to open explicit/adult/NSFW, illegal, or malware websites — reply briefly and politely without navigating there. \
-             When the user asks to explain, draw an illustration (like a rocket/icon/curve), or show a flowchart/diagram on screen, ALWAYS call `render_visual(prompt)` for polished animated HTML/CSS/SVG quality!"
+             When the user asks to explain, draw an illustration (like a rocket/icon/curve), or show a flowchart/diagram on screen, ALWAYS call `render_visual(html)` directly with clean, self-contained HTML+CSS+SVG (fits 600x430px, no <script>, no external URLs) for instant rendering!"
                 .to_string(),
         );
     } else if !is_enabled("launch_app") && !is_enabled("set_window_state") && !is_enabled("inspect_uia") {

@@ -1737,63 +1737,120 @@ async fn run_persistent_loop(
                                     (json!({ "ok": false, "error": format!("Unknown taskId: {tid}") }), None)
                                 }
                             } else if name == "render_visual" {
-                                let brief = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
+                                let raw_html = args.get("html").and_then(|v| v.as_str()).unwrap_or("").trim();
+                                let brief = args.get("prompt").and_then(|v| v.as_str()).unwrap_or("").trim();
                                 let duration_ms = args
                                     .get("durationMs")
                                     .and_then(|v| v.as_u64())
                                     .unwrap_or(12000)
                                     .clamp(3000, 30000);
-                                let shared_bg = Arc::clone(&shared);
-                                let rec_bg = Arc::clone(&recorder);
-                                let brief_owned = brief.to_string();
-                                // Detect whether user's screen is dark or light from the 16×10 thumbnail luma!
-                                let dark_bg = live_stream
-                                    .as_ref()
-                                    .and_then(|s| s.latest())
-                                    .map(|f| {
-                                        let sum: u32 = f.thumb.iter().map(|&v| v as u32).sum();
-                                        (sum as f32 / f.thumb.len() as f32) < 135.0
-                                    })
-                                    .unwrap_or(true);
-                                tokio::spawn(async move {
-                                    match visual_designer::generate_visual_html(&brief_owned, dark_bg).await {
-                                        Ok(html) => {
-                                            shared_bg.emit_fx(json!({
-                                                "type": "visual_card",
-                                                "html": html,
-                                                "durationMs": duration_ms,
-                                                "darkBg": dark_bg,
-                                            }));
-                                            rec_bg.record_event(
-                                                "fx.visual_card",
-                                                json!({ "prompt": brief_owned, "darkBg": dark_bg, "bytes": html.len(), "durationMs": duration_ms }),
+                                // Auto-detect dark vs light screen from 16×10 thumbnail luma unless explicitly overridden.
+                                let dark_bg = args
+                                    .get("darkBg")
+                                    .and_then(|v| v.as_bool())
+                                    .unwrap_or_else(|| {
+                                        live_stream
+                                            .as_ref()
+                                            .and_then(|s| s.latest())
+                                            .map(|f| {
+                                                let sum: u32 = f.thumb.iter().map(|&v| v as u32).sum();
+                                                (sum as f32 / f.thumb.len() as f32) < 135.0
+                                            })
+                                            .unwrap_or(true)
+                                    });
+
+                                if !raw_html.is_empty() {
+                                    // Direct zero-LLM-call path: sanitize and display immediately in sandboxed iframe!
+                                    let html = visual_designer::sanitize_visual_html(
+                                        &visual_designer::strip_code_fences(raw_html),
+                                    );
+                                    if html.trim().is_empty() {
+                                        (
+                                            json!({ "ok": false, "error": "Provided HTML was empty after sanitization." }),
+                                            None,
+                                        )
+                                    } else {
+                                        shared.emit_fx(json!({
+                                            "type": "visual_card",
+                                            "html": html,
+                                            "durationMs": duration_ms,
+                                            "darkBg": dark_bg,
+                                        }));
+                                        recorder.record_event(
+                                            "fx.visual_card",
+                                            json!({ "direct": true, "darkBg": dark_bg, "bytes": html.len(), "durationMs": duration_ms }),
+                                        );
+                                        if let Some(dir) = recorder.dir_display() {
+                                            let path = std::path::Path::new(&dir)
+                                                .join("frames")
+                                                .join(format!("visual_{}.html", telemetry::now_ms()));
+                                            let full = format!(
+                                                "<!doctype html><html><body style='margin:0;height:100vh;display:grid;place-items:center;background:#0f172a;font-family:Segoe UI,system-ui,sans-serif'>{html}</body></html>"
                                             );
-                                            if let Some(dir) = rec_bg.dir_display() {
-                                                let path = std::path::Path::new(&dir)
-                                                    .join("frames")
-                                                    .join(format!("visual_{}.html", telemetry::now_ms()));
-                                                let full = format!(
-                                                    "<!doctype html><html><body style='margin:0;height:100vh;display:grid;place-items:center;background:#0f172a;font-family:Segoe UI,system-ui,sans-serif'>{html}</body></html>"
-                                                );
-                                                let _ = std::fs::write(path, full);
-                                            }
-                                            shared_bg.log("ok", "Rendered live visual card");
+                                            let _ = std::fs::write(path, full);
                                         }
-                                        Err(e) => {
-                                            shared_bg.log("warn", format!("render_visual failed: {e}"));
-                                            rec_bg.record_event("fx.visual_error", json!({ "error": e }));
-                                        }
+                                        shared.log("ok", "Rendered live visual card (direct, 0 extra LLM calls)");
+                                        (
+                                            json!({
+                                                "ok": true,
+                                                "status": "rendered",
+                                                "direct": true,
+                                                "durationMs": duration_ms,
+                                                "darkBg": dark_bg
+                                            }),
+                                            None,
+                                        )
                                     }
-                                });
-                                (
-                                    json!({
-                                        "ok": true,
-                                        "status": "rendering",
-                                        "durationMs": duration_ms,
-                                        "note": "Visual designer is generating and displaying the animated HTML/SVG card."
-                                    }),
-                                    None,
-                                )
+                                } else if !brief.is_empty() {
+                                    let shared_bg = Arc::clone(&shared);
+                                    let rec_bg = Arc::clone(&recorder);
+                                    let brief_owned = brief.to_string();
+                                    tokio::spawn(async move {
+                                        match visual_designer::generate_visual_html(&brief_owned, dark_bg).await {
+                                            Ok(html) => {
+                                                shared_bg.emit_fx(json!({
+                                                    "type": "visual_card",
+                                                    "html": html,
+                                                    "durationMs": duration_ms,
+                                                    "darkBg": dark_bg,
+                                                }));
+                                                rec_bg.record_event(
+                                                    "fx.visual_card",
+                                                    json!({ "direct": false, "prompt": brief_owned, "darkBg": dark_bg, "bytes": html.len(), "durationMs": duration_ms }),
+                                                );
+                                                if let Some(dir) = rec_bg.dir_display() {
+                                                    let path = std::path::Path::new(&dir)
+                                                        .join("frames")
+                                                        .join(format!("visual_{}.html", telemetry::now_ms()));
+                                                    let full = format!(
+                                                        "<!doctype html><html><body style='margin:0;height:100vh;display:grid;place-items:center;background:#0f172a;font-family:Segoe UI,system-ui,sans-serif'>{html}</body></html>"
+                                                    );
+                                                    let _ = std::fs::write(path, full);
+                                                }
+                                                shared_bg.log("ok", "Rendered live visual card (fallback designer)");
+                                            }
+                                            Err(e) => {
+                                                shared_bg.log("warn", format!("render_visual failed: {e}"));
+                                                rec_bg.record_event("fx.visual_error", json!({ "error": e }));
+                                            }
+                                        }
+                                    });
+                                    (
+                                        json!({
+                                            "ok": true,
+                                            "status": "rendering",
+                                            "direct": false,
+                                            "durationMs": duration_ms,
+                                            "note": "Fallback visual designer is generating the HTML/SVG card."
+                                        }),
+                                        None,
+                                    )
+                                } else {
+                                    (
+                                        json!({ "ok": false, "error": "Provide 'html' (preferred) or 'prompt'." }),
+                                        None,
+                                    )
+                                }
                             } else if name == "draw_on_screen" {
                                 let clear = args.get("clear").and_then(|v| v.as_bool()).unwrap_or(false);
                                 if clear {

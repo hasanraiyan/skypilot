@@ -454,7 +454,46 @@ fn run_notepad_smoke_test(ctx: State<'_, AppCtx>) -> Result<SmokeTestResult, Str
     })
 }
 
+struct SingleInstanceGuard(windows::Win32::Foundation::HANDLE);
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+
+fn acquire_single_instance_guard() -> Option<SingleInstanceGuard> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, SetForegroundWindow, ShowWindow, SW_SHOW,
+    };
+
+    let name: Vec<u16> = "Local\\SkyPilotSingleInstanceMutex\0".encode_utf16().collect();
+    let handle = unsafe { CreateMutexW(None, true, PCWSTR(name.as_ptr())).ok()? };
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        let title: Vec<u16> = "SkyPilot\0".encode_utf16().collect();
+        unsafe {
+            if let Ok(hwnd) = FindWindowW(None, PCWSTR(title.as_ptr())) {
+                if !hwnd.0.is_null() {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
+                    let _ = SetForegroundWindow(hwnd);
+                }
+            }
+            let _ = CloseHandle(handle);
+        }
+        return None;
+    }
+    Some(SingleInstanceGuard(handle))
+}
+
 pub fn run() {
+    let Some(_single_instance) = acquire_single_instance_guard() else {
+        return;
+    };
     let shared = SharedState::new();
     let live = agent::LiveSessionManager::new();
     let tel = telemetry::Telemetry::new();

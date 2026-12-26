@@ -106,7 +106,7 @@ pub async fn generate_visual_html(prompt: &str, dark_bg: bool) -> Result<String,
     Err(last_err)
 }
 
-fn strip_code_fences(s: &str) -> String {
+pub fn strip_code_fences(s: &str) -> String {
     let trimmed = s.trim();
     if let Some(rest) = trimmed.strip_prefix("```") {
         let after_lang = rest
@@ -123,7 +123,114 @@ fn strip_code_fences(s: &str) -> String {
     trimmed.to_string()
 }
 
-/// Removes `<script>` blocks for safe sandboxed rendering.
+/// Strips inline `on*=` event handlers and `javascript:` URLs inside HTML tags.
+fn strip_dangerous_attrs(html: &str) -> String {
+    let mut result = String::with_capacity(html.len());
+    let chars: Vec<char> = html.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != '<' {
+            result.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        // Copy opening '<' and tag name.
+        let tag_start = i;
+        while i < chars.len() && chars[i] != '>' {
+            i += 1;
+        }
+        let tag_end = if i < chars.len() { i + 1 } else { i };
+        let tag: String = chars[tag_start..tag_end].iter().collect();
+        i = tag_end;
+
+        // Fast-path closing tags and comments.
+        if tag.starts_with("</") || tag.starts_with("<!--") || tag.starts_with("<!") {
+            result.push_str(&tag);
+            continue;
+        }
+
+        // Parse tag header + attributes.
+        let inner = tag.trim_start_matches('<').trim_end_matches('>');
+        let self_closing = inner.ends_with('/');
+        let inner = if self_closing { &inner[..inner.len() - 1] } else { inner };
+        let mut iter = inner.char_indices().peekable();
+        let mut name_end = inner.len();
+        while let Some(&(idx, c)) = iter.peek() {
+            if c.is_whitespace() {
+                name_end = idx;
+                break;
+            }
+            iter.next();
+        }
+        result.push('<');
+        result.push_str(&inner[..name_end]);
+
+        let bytes = inner.as_bytes();
+        let mut p = name_end;
+        while p < bytes.len() {
+            while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if p >= bytes.len() {
+                break;
+            }
+            let attr_start = p;
+            while p < bytes.len() && bytes[p] != b'=' && !bytes[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            let attr_name = &inner[attr_start..p];
+            let mut q = p;
+            while q < bytes.len() && bytes[q].is_ascii_whitespace() {
+                q += 1;
+            }
+            let (raw_attr, val_slice) = if q < bytes.len() && bytes[q] == b'=' {
+                q += 1;
+                while q < bytes.len() && bytes[q].is_ascii_whitespace() {
+                    q += 1;
+                }
+                let val_start = q;
+                if q < bytes.len() && (bytes[q] == b'"' || bytes[q] == b'\'') {
+                    let quote = bytes[q];
+                    q += 1;
+                    let content_start = q;
+                    while q < bytes.len() && bytes[q] != quote {
+                        q += 1;
+                    }
+                    let content_end = q;
+                    if q < bytes.len() {
+                        q += 1;
+                    }
+                    p = q;
+                    (&inner[attr_start..p], &inner[content_start..content_end])
+                } else {
+                    while q < bytes.len() && !bytes[q].is_ascii_whitespace() {
+                        q += 1;
+                    }
+                    p = q;
+                    (&inner[attr_start..p], &inner[val_start..q])
+                }
+            } else {
+                p = q;
+                (attr_name, "")
+            };
+
+            let name_lower = attr_name.to_ascii_lowercase();
+            let val_lower = val_slice.trim().to_ascii_lowercase();
+            if name_lower.starts_with("on") || val_lower.starts_with("javascript:") {
+                continue;
+            }
+            result.push(' ');
+            result.push_str(raw_attr);
+        }
+        if self_closing {
+            result.push('/');
+        }
+        result.push('>');
+    }
+    result
+}
+
+/// Removes `<script>` blocks, inline `on*=` handlers, and `javascript:` URLs for safe sandboxed rendering.
 pub fn sanitize_visual_html(html: &str) -> String {
     let mut out = html.to_string();
     loop {
@@ -138,7 +245,7 @@ pub fn sanitize_visual_html(html: &str) -> String {
             break;
         }
     }
-    out
+    strip_dangerous_attrs(&out)
 }
 
 #[cfg(test)]
@@ -153,6 +260,19 @@ mod tests {
         assert!(!clean.contains("alert(1)"));
         assert!(clean.contains("<svg>"));
         assert!(clean.contains("<circle"));
+    }
+
+    #[test]
+    fn strips_inline_handlers_and_javascript_urls() {
+        let raw = "```html\n<div onclick=\"evil()\" onmouseover='bad()'><img src=x onerror=alert(1) /><a href=\"javascript:alert(2)\">hi</a><svg viewBox=\"0 0 100 100\"><rect width=\"50\" height=\"50\"/></svg></div>\n```";
+        let clean = sanitize_visual_html(&strip_code_fences(raw));
+        assert!(!clean.contains("onclick"));
+        assert!(!clean.contains("onmouseover"));
+        assert!(!clean.contains("onerror"));
+        assert!(!clean.contains("javascript:"));
+        assert!(clean.contains("<svg"));
+        assert!(clean.contains("<rect"));
+        assert!(clean.contains(">hi</a>"));
     }
 
     #[test]
