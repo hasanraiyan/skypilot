@@ -42,8 +42,28 @@ body,
   background: transparent;
 }
 
-.root.anchor-right {
+.root.align-left {
+  align-items: flex-start;
+}
+
+.root.align-center {
+  align-items: center;
+}
+
+.root.align-right {
   align-items: flex-end;
+}
+
+/* dir-down: orb pinned at top, panels grow downward */
+.root.dir-down {
+  flex-direction: column-reverse;
+  justify-content: flex-end;
+}
+
+/* dir-up: orb pinned at bottom, panels grow upward */
+.root.dir-up {
+  flex-direction: column;
+  justify-content: flex-end;
 }
 
 /* Morphing pill: collapses to a 52px center orb, expands symmetrically left & right */

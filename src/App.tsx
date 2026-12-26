@@ -103,6 +103,14 @@ export default function App() {
     if (saved === "bottom-right" || saved === "custom") return saved;
     return "top-center";
   });
+  const [orbLayout, setOrbLayout] = useState<{
+    hAlign: "left" | "center" | "right";
+    vDir: "up" | "down";
+  }>(() =>
+    window.localStorage.getItem("skypilot.windowAnchor") === "bottom-right"
+      ? { hAlign: "right", vDir: "up" }
+      : { hAlign: "center", vDir: "down" },
+  );
   const windowAnchorRef = useRef(windowAnchor);
   windowAnchorRef.current = windowAnchor;
   const showOnboardingRef = useRef(false);
@@ -157,46 +165,72 @@ export default function App() {
 
         let newX = pos.x;
         let newY = pos.y;
+        let nextHAlign: "left" | "center" | "right" = "center";
+        let nextVDir: "up" | "down" = "down";
 
         if (mon) {
-          const workBottom = mon.position.y + mon.size.height - Math.round(52 * scale);
+          const mx = mon.position.x;
+          const my = mon.position.y;
+          const mw = mon.size.width;
+          const mh = mon.size.height;
+          const workBottom = my + mh - Math.round(52 * scale);
+
           if (anchor === "top-center") {
-            newX = mon.position.x + Math.round((mon.size.width - physW) / 2);
-            newY = mon.position.y + Math.round(12 * scale);
+            newX = mx + Math.round((mw - physW) / 2);
+            newY = my + Math.round(12 * scale);
+            nextHAlign = "center";
+            nextVDir = "down";
           } else if (anchor === "bottom-right") {
-            newX = mon.position.x + mon.size.width - physW - Math.round(16 * scale);
+            newX = mx + mw - physW - Math.round(16 * scale);
             newY = workBottom - physH;
+            nextHAlign = "right";
+            nextVDir = "up";
           } else {
             // Restore saved custom coords when explicitly re-anchoring (e.g. startup).
+            let refX = pos.x;
+            let refY = pos.y;
             if (anchorOverride === "custom") {
               try {
                 const raw = window.localStorage.getItem("skypilot.windowPos");
                 if (raw) {
                   const saved = JSON.parse(raw) as { x?: number; y?: number };
                   if (typeof saved.x === "number" && typeof saved.y === "number") {
-                    newX = saved.x;
-                    newY = saved.y;
+                    refX = saved.x;
+                    refY = saved.y;
                   }
                 }
               } catch {
                 // Ignore invalid saved position
               }
-            } else if (targetH !== prevH && pos.y > mon.position.y + mon.size.height * 0.45) {
-              // Anchor the bottom edge when near the bottom so panel grows upward cleanly.
-              const prevPhysH = Math.round(prevH * scale);
-              const bottomEdge = pos.y + prevPhysH;
-              newY = bottomEdge - physH;
             }
-            const minX = mon.position.x + Math.round(8 * scale);
-            const maxX = mon.position.x + mon.size.width - physW - Math.round(8 * scale);
+            const prevPhysH = Math.round(prevH * scale);
+            const cx = refX + physW / 2;
+            const cy = refY + prevPhysH / 2;
+
+            nextHAlign =
+              cx < mx + mw * 0.33 ? "left" : cx > mx + mw * 0.67 ? "right" : "center";
+            nextVDir = cy > my + mh * 0.55 ? "up" : "down";
+
+            newX = refX;
+            // Pin the orb's vertical edge: keep bottom fixed when growing up, top fixed when growing down.
+            newY =
+              anchorOverride === "custom"
+                ? refY
+                : nextVDir === "up"
+                  ? refY + prevPhysH - physH
+                  : refY;
+
+            const minX = mx + Math.round(8 * scale);
+            const maxX = mx + mw - physW - Math.round(8 * scale);
             newX = Math.max(minX, Math.min(newX, maxX));
             newY = Math.max(
-              mon.position.y + Math.round(8 * scale),
+              my + Math.round(8 * scale),
               Math.min(newY, workBottom - physH),
             );
           }
         }
 
+        setOrbLayout({ hAlign: nextHAlign, vDir: nextVDir });
         lastHeightRef.current = targetH;
         await win.setSize(new LogicalSize(PILL_W, targetH));
         await win.setPosition(new PhysicalPosition(newX, newY));
@@ -361,11 +395,29 @@ export default function App() {
       if (isProgrammaticMoveRef.current || showOnboardingRef.current) return;
       const { x, y } = ev.payload;
       if (moveSaveTimer !== null) window.clearTimeout(moveSaveTimer);
-      moveSaveTimer = window.setTimeout(() => {
+      moveSaveTimer = window.setTimeout(async () => {
         window.localStorage.setItem("skypilot.windowPos", JSON.stringify({ x, y }));
         window.localStorage.setItem("skypilot.windowAnchor", "custom");
         setWindowAnchor("custom");
         windowAnchorRef.current = "custom";
+        try {
+          const mon = await currentMonitor();
+          if (mon) {
+            const scale = mon.scaleFactor || 1;
+            const cx = x + (PILL_W * scale) / 2;
+            const cy = y + (lastHeightRef.current * scale) / 2;
+            const hAlign =
+              cx < mon.position.x + mon.size.width * 0.33
+                ? "left"
+                : cx > mon.position.x + mon.size.width * 0.67
+                  ? "right"
+                  : "center";
+            const vDir = cy > mon.position.y + mon.size.height * 0.55 ? "up" : "down";
+            setOrbLayout({ hAlign, vDir });
+          }
+        } catch {
+          // Ignore monitor query failure
+        }
       }, 200);
     });
 
@@ -595,7 +647,7 @@ export default function App() {
   }
 
   return (
-    <div className={`root ${windowAnchor === "bottom-right" ? "anchor-right" : ""}`}>
+    <div className={`root align-${orbLayout.hAlign} dir-${orbLayout.vDir}`}>
       {expanded && (
         <div className="panel oneui-panel">
           <div className="oneui-header" data-tauri-drag-region>
