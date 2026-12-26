@@ -42,6 +42,9 @@ export default function App() {
     () => window.localStorage.getItem("skypilot.assistantName") || "SkyPilot",
   );
   const [nameSaved, setNameSaved] = useState(false);
+  const [wakeEnabled, setWakeEnabled] = useState(true);
+  const [wakePhrase, setWakePhrase] = useState("Friday");
+  const [wakeSaved, setWakeSaved] = useState(false);
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [modelId, setModelId] = useState("gemini-4-live");
   const [liveScreen, setLiveScreen] = useState(true);
@@ -228,6 +231,12 @@ export default function App() {
       .catch(() => {});
     invoke<string>("get_user_context").then(setUserContext).catch(() => {});
     invoke<boolean>("get_video_recording_enabled").then(setRecordVideo).catch(() => {});
+    invoke<{ enabled: boolean; phrase: string }>("get_wake_word_config")
+      .then((cfg) => {
+        setWakeEnabled(cfg.enabled);
+        setWakePhrase(cfg.phrase);
+      })
+      .catch(() => {});
     if (window.localStorage.getItem("skypilot.showInRecording") === "false") {
       invoke<boolean>("set_capture_visibility", { visible: false }).catch(() => {});
     }
@@ -982,6 +991,64 @@ export default function App() {
                 />
                 <span className="oneui-switch" />
               </label>
+
+              <label className="oneui-toggle-row">
+                <div className="oneui-toggle-text">
+                  <span>Wake word mode</span>
+                  <small>Only stream audio after saying wake phrase</small>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={wakeEnabled}
+                  onChange={(e) => {
+                    const next = e.target.checked;
+                    setWakeEnabled(next);
+                    invoke<{ enabled: boolean; phrase: string }>("set_wake_word_config", {
+                      enabled: next,
+                      phrase: wakePhrase,
+                    })
+                      .then((cfg) => {
+                        setWakeEnabled(cfg.enabled);
+                        setWakePhrase(cfg.phrase);
+                      })
+                      .catch((err) => setError(String(err)));
+                  }}
+                />
+                <span className="oneui-switch" />
+              </label>
+
+              {wakeEnabled && (
+                <div className="oneui-key-row" style={{ paddingTop: 4 }}>
+                  <input
+                    className="oneui-field"
+                    type="text"
+                    maxLength={24}
+                    placeholder="Friday"
+                    value={wakePhrase}
+                    onChange={(e) => {
+                      setWakePhrase(e.target.value);
+                      setWakeSaved(false);
+                    }}
+                  />
+                  <button
+                    className="oneui-btn-primary"
+                    onClick={() => {
+                      invoke<{ enabled: boolean; phrase: string }>("set_wake_word_config", {
+                        enabled: wakeEnabled,
+                        phrase: wakePhrase,
+                      })
+                        .then((cfg) => {
+                          setWakePhrase(cfg.phrase);
+                          setWakeSaved(true);
+                          window.setTimeout(() => setWakeSaved(false), 1800);
+                        })
+                        .catch((err) => setError(String(err)));
+                    }}
+                  >
+                    {wakeSaved ? "Saved" : "Save"}
+                  </button>
+                </div>
+              )}
 
               <label className="oneui-toggle-row">
                 <div className="oneui-toggle-text">

@@ -22,6 +22,7 @@ mod uia;
 mod video_mf;
 mod vision_policy;
 mod visual_designer;
+mod wake_word;
 mod windows_api;
 
 use capture::CaptureResult;
@@ -664,6 +665,8 @@ pub fn run() {
             save_user_context,
             get_assistant_name,
             save_assistant_name,
+            get_wake_word_config,
+            set_wake_word_config,
             open_api_keys_page,
             list_sessions,
             get_session_events,
@@ -772,6 +775,29 @@ fn get_user_context() -> String {
 #[tauri::command]
 fn get_assistant_name() -> String {
     credentials::read_assistant_name()
+}
+
+#[tauri::command]
+fn get_wake_word_config() -> wake_word::WakeWordConfig {
+    wake_word::load_config()
+}
+
+#[tauri::command]
+fn set_wake_word_config(
+    ctx: State<'_, AppCtx>,
+    enabled: bool,
+    phrase: String,
+) -> Result<wake_word::WakeWordConfig, String> {
+    let saved = wake_word::save_config(enabled, &phrase)?;
+    ctx.shared.log(
+        "info",
+        if saved.enabled {
+            format!("Wake word enabled (\"{}\")", saved.phrase)
+        } else {
+            "Wake word disabled (always listening)".to_string()
+        },
+    );
+    Ok(saved)
 }
 
 #[tauri::command]

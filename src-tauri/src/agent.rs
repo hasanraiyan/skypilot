@@ -1,7 +1,7 @@
 use crate::{
     audio, capture, computer_agent, credentials, input, loop_guard, overlay, policy, privacy,
     session_recorder, state, telemetry, tool_registry, uia, vision_policy, visual_designer,
-    windows_api,
+    wake_word, windows_api,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -1093,6 +1093,20 @@ async fn run_persistent_loop(
     let mut user_turn_since_reply = true;
     let mut suppressing_repeat = false;
     let mut user_hearing = false;
+    let mut wake_cfg = wake_word::load_config();
+    const WAKE_AWAKE_TIMEOUT: Duration = Duration::from_secs(20);
+    let mut awake = !wake_cfg.enabled || !pending_prompts.is_empty();
+    let mut last_awake_activity = Instant::now();
+    let (wake_tx, mut wake_rx) = mpsc::unbounded_channel::<()>();
+    let mut wake_listener = if wake_cfg.enabled {
+        shared.log("info", format!("Wake-word standby active (say \"{}\")", wake_cfg.phrase));
+        Some(wake_word::WakeWordListener::start(
+            wake_cfg.phrase.clone(),
+            wake_tx.clone(),
+        ))
+    } else {
+        None
+    };
     let mut last_activity = Instant::now();
     let mut last_prompt_tokens: u64 = 0;
     let mut user_turn_seq: u64 = 0;
@@ -1123,6 +1137,9 @@ async fn run_persistent_loop(
         // - Silent/Waiting: Idle (flat gray dots)
         let speaking = player.as_ref().map(|p| p.has_pending()).unwrap_or(false);
         let working = active_bg_tasks.load(Ordering::SeqCst) > 0;
+        if speaking || working {
+            last_awake_activity = Instant::now();
+        }
         ai_speaking_flag.store(speaking, Ordering::SeqCst);
         if setup_ready {
             if speaking {
@@ -1231,6 +1248,23 @@ async fn run_persistent_loop(
         }
 
         tokio::select! {
+            // Local SAPI wake-word listener trigger.
+            Some(()) = wake_rx.recv() => {
+                if !awake {
+                    awake = true;
+                    last_awake_activity = Instant::now();
+                    last_activity = Instant::now();
+                    shared.log("ok", "Wake word detected — listening");
+                    if let Some(app) = shared.app_handle() {
+                        let _ = app.emit(
+                            "skypilot://avatar",
+                            json!({ "type": "reaction", "reaction": "blink" }),
+                        );
+                    }
+                    shared.set_activity(AgentActivity::Listening);
+                }
+            }
+
             // Wake every 120ms when a notification or compaction is waiting for AI speech to end.
             _ = notify_flush_tick.tick(), if !pending_task_notifies.is_empty() || pending_compact => {}
 
@@ -1244,13 +1278,14 @@ async fn run_persistent_loop(
 
             Some(vad_ev) = vad_rx.recv() => {
                 let speaking_now = player.as_ref().map(|p| p.has_pending()).unwrap_or(false);
-                if setup_ready && !speaking_now {
+                if setup_ready && awake && !speaking_now {
                     match vad_ev {
                         audio::VadEvent::SpeechStarted => {
                             user_hearing = true;
                             tool_state.loop_guard.reset();
                             shared.set_activity(AgentActivity::Listening);
                             last_activity = Instant::now();
+                            last_awake_activity = Instant::now();
                             user_turn_since_reply = true;
                             suppressing_repeat = false;
                         }
@@ -1259,6 +1294,7 @@ async fn run_persistent_loop(
                             user_turn_seq += 1;
                             shared.set_activity(AgentActivity::Idle);
                             last_activity = Instant::now();
+                            last_awake_activity = Instant::now();
                             user_turn_since_reply = true;
                             suppressing_repeat = false;
                             // Explicitly flush server audio buffer so Gemini ends the turn cleanly!
@@ -1288,9 +1324,42 @@ async fn run_persistent_loop(
             }
 
             _ = idle_tick.tick() => {
+                let latest_wake = wake_word::load_config();
+                if latest_wake != wake_cfg {
+                    wake_cfg = latest_wake;
+                    if let Some(old) = wake_listener.take() {
+                        old.stop();
+                    }
+                    if wake_cfg.enabled {
+                        wake_listener = Some(wake_word::WakeWordListener::start(
+                            wake_cfg.phrase.clone(),
+                            wake_tx.clone(),
+                        ));
+                        awake = false;
+                        shared.set_activity(AgentActivity::Idle);
+                        shared.log("info", format!("Wake-word standby active (say \"{}\")", wake_cfg.phrase));
+                    } else {
+                        awake = true;
+                    }
+                }
                 let speaking_now = player.as_ref().map(|p| p.has_pending()).unwrap_or(false);
                 let working_now = active_bg_tasks.load(Ordering::SeqCst) > 0;
-                if !speaking_now && !working_now && last_activity.elapsed() > Duration::from_secs(IDLE_TIMEOUT_SECS) {
+                if wake_cfg.enabled
+                    && awake
+                    && !speaking_now
+                    && !working_now
+                    && !user_hearing
+                    && last_awake_activity.elapsed() >= WAKE_AWAKE_TIMEOUT
+                {
+                    awake = false;
+                    shared.set_activity(AgentActivity::Idle);
+                    shared.log("info", "Returning to wake-word standby");
+                }
+                if (!wake_cfg.enabled || awake)
+                    && !speaking_now
+                    && !working_now
+                    && last_activity.elapsed() > Duration::from_secs(IDLE_TIMEOUT_SECS)
+                {
                     shared.log("info", "Auto-stopped idle Gemini Live session (90s inactive) to save tokens");
                     break;
                 }
@@ -1304,6 +1373,8 @@ async fn run_persistent_loop(
                         break;
                     }
                     LiveCmd::SendText(text) => {
+                        awake = true;
+                        last_awake_activity = Instant::now();
                         if shared.status() != SessionStatus::Active {
                             shared.transition(
                                 SessionStatus::Active,
@@ -1347,8 +1418,8 @@ async fn run_persistent_loop(
             }
 
             Some(mic_b64) = mic_rx.recv() => {
-                // Fix #4: Only stream mic audio when session is Active (Pause stops listening!).
-                if setup_ready && shared.status() == SessionStatus::Active {
+                // Only stream mic audio when session is Active AND awake (Sleeping = 0 idle tokens!).
+                if setup_ready && awake && shared.status() == SessionStatus::Active {
                     if !logged_first_mic {
                         logged_first_mic = true;
                         shared.log("info", "First silence-gated 16kHz audio chunk streamed (realtimeInput.audio)");
