@@ -625,6 +625,9 @@ pub fn run() {
             set_capture_visibility,
             get_user_context,
             save_user_context,
+            get_assistant_name,
+            save_assistant_name,
+            open_api_keys_page,
             list_sessions,
             get_session_events,
             get_session_frame_data_url,
@@ -727,6 +730,29 @@ fn open_session_path(path: String) -> Result<(), String> {
 #[tauri::command]
 fn get_user_context() -> String {
     credentials::read_user_context()
+}
+
+#[tauri::command]
+fn get_assistant_name() -> String {
+    credentials::read_assistant_name()
+}
+
+#[tauri::command]
+fn save_assistant_name(ctx: State<'_, AppCtx>, name: String) -> Result<String, String> {
+    let saved = credentials::save_assistant_name(&name)?;
+    ctx.shared
+        .log("ok", format!("Assistant name set to '{saved}'"));
+    Ok(saved)
+}
+
+#[tauri::command]
+fn open_api_keys_page() -> Result<(), String> {
+    const URL: &str = "https://aistudio.google.com/api-keys";
+    Command::new("rundll32")
+        .args(["url.dll,FileProtocolHandler", URL])
+        .spawn()
+        .map_err(|e| format!("Could not open API keys page: {e}"))?;
+    Ok(())
 }
 
 #[tauri::command]

@@ -10,6 +10,7 @@ import {
 import { isRegistered, register, unregister } from "@tauri-apps/plugin-global-shortcut";
 import type { MicTestResult, StateSnapshot } from "./types";
 import { SkyPilotAvatar } from "./components/SkyPilotAvatar";
+import { Onboarding } from "./components/Onboarding";
 
 const HOTKEY_CANDIDATES = [
   { accel: "CommandOrControl+Shift+Space", label: "Ctrl+Shift+Space" },
@@ -35,6 +36,12 @@ export default function App() {
     logs: [],
   });
   const [hasKey, setHasKey] = useState(false);
+  const [keyChecked, setKeyChecked] = useState(false);
+  const [showOnboarding, setShowOnboarding] = useState(false);
+  const [assistantName, setAssistantName] = useState<string>(
+    () => window.localStorage.getItem("skypilot.assistantName") || "SkyPilot",
+  );
+  const [nameSaved, setNameSaved] = useState(false);
   const [apiKeyInput, setApiKeyInput] = useState("");
   const [modelId, setModelId] = useState("gemini-4-live");
   const [liveScreen, setLiveScreen] = useState(true);
@@ -178,14 +185,35 @@ export default function App() {
 
   useEffect(() => {
     invoke<StateSnapshot>("get_state").then(setState).catch(() => {});
-    invoke<boolean>("has_gemini_api_key").then(setHasKey).catch(() => {});
+    invoke<boolean>("has_gemini_api_key")
+      .then((exists) => {
+        setHasKey(exists);
+        const onboarded = window.localStorage.getItem("skypilot.onboarded") === "true";
+        if (!exists || !onboarded) {
+          setShowOnboarding(true);
+          resizeForMode("panel", true);
+        } else {
+          resizeForMode("pill", true);
+        }
+      })
+      .catch(() => {
+        resizeForMode("pill", true);
+      })
+      .finally(() => setKeyChecked(true));
+    invoke<string>("get_assistant_name")
+      .then((n) => {
+        if (n) {
+          setAssistantName(n);
+          window.localStorage.setItem("skypilot.assistantName", n);
+        }
+      })
+      .catch(() => {});
     invoke<string>("get_user_context").then(setUserContext).catch(() => {});
     invoke<boolean>("get_video_recording_enabled").then(setRecordVideo).catch(() => {});
     invoke<string[]>("list_mics").then(setMics).catch(() => {});
     invoke<string[]>("list_speakers").then(setSpeakers).catch(() => {});
     invoke<string[]>("get_browser_bridge_status").then(setBridgeProfiles).catch(() => {});
     invoke<string>("get_chrome_extension_path").then(setExtensionPath).catch(() => {});
-    resizeForMode("pill", true);
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.ctrlKey && e.key === ",") {
@@ -393,13 +421,35 @@ export default function App() {
 
   const isOpen = !collapsed || expanded;
 
+  if (keyChecked && showOnboarding) {
+    return (
+      <div className="root">
+        <Onboarding
+          hasKey={hasKey}
+          initialName={assistantName}
+          initialAvatarEnabled={avatarEnabled}
+          onComplete={({ hasKey: savedKey, assistantName: savedName, avatarEnabled: savedAvatar }) => {
+            setHasKey(savedKey);
+            setAssistantName(savedName);
+            setAvatarEnabled(savedAvatar);
+            avatarEnabledRef.current = savedAvatar;
+            setShowOnboarding(false);
+            setExpanded(false);
+            setCollapsed(true);
+            void resizeForMode("pill", true);
+          }}
+        />
+      </div>
+    );
+  }
+
   return (
     <div className="root">
       {expanded && (
         <div className="panel oneui-panel">
           <div className="oneui-header">
             <div className="oneui-title-wrap">
-              <span className="oneui-title">SkyPilot</span>
+              <span className="oneui-title">{assistantName}</span>
               <span className={`oneui-status-chip ${hasKey ? "ok" : "warn"}`}>
                 {hasKey ? "Ready" : "Key needed"}
               </span>
@@ -682,6 +732,39 @@ export default function App() {
               )
             ) : (
               <>
+
+            <div className="oneui-group">
+              <div className="oneui-label">Assistant name</div>
+              <div className="oneui-key-row">
+                <input
+                  className="oneui-field"
+                  type="text"
+                  maxLength={32}
+                  placeholder="e.g. Friday"
+                  value={assistantName}
+                  onChange={(e) => {
+                    setAssistantName(e.target.value);
+                    setNameSaved(false);
+                  }}
+                />
+                <button
+                  className="oneui-btn-primary"
+                  onClick={() => {
+                    invoke<string>("save_assistant_name", { name: assistantName })
+                      .then((saved) => {
+                        setAssistantName(saved);
+                        window.localStorage.setItem("skypilot.assistantName", saved);
+                        setNameSaved(true);
+                        window.setTimeout(() => setNameSaved(false), 1800);
+                      })
+                      .catch((err) => setError(String(err)));
+                  }}
+                >
+                  {nameSaved ? "Saved" : "Save"}
+                </button>
+              </div>
+              <div className="oneui-hint">Used by Gemini Live &amp; pill placeholder.</div>
+            </div>
 
             <div className="oneui-group">
               <div className="oneui-label">Model &amp; API Key</div>
@@ -1025,7 +1108,7 @@ export default function App() {
           <input
             className="pill-input"
             type="text"
-            placeholder="Control computer"
+            placeholder={`Ask ${assistantName}`}
             value={prompt}
             onChange={(e) => setPrompt(e.target.value)}
             onFocus={() => {

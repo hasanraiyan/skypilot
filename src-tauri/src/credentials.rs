@@ -117,3 +117,41 @@ pub fn save_user_context(text: &str) -> Result<String, String> {
     std::fs::write(&path, &cleaned).map_err(|e| format!("Could not save user context: {e}"))?;
     Ok(cleaned)
 }
+
+fn assistant_name_path() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("LOCALAPPDATA")?;
+    Some(std::path::PathBuf::from(base).join("SkyPilot").join("assistant_name.txt"))
+}
+
+/// Reads the user-chosen assistant name (defaults to "SkyPilot").
+pub fn read_assistant_name() -> String {
+    let Some(path) = assistant_name_path() else {
+        return "SkyPilot".to_string();
+    };
+    let name: String = std::fs::read_to_string(path)
+        .map(|s| s.trim().chars().take(32).collect())
+        .unwrap_or_default();
+    if name.is_empty() {
+        "SkyPilot".to_string()
+    } else {
+        name
+    }
+}
+
+/// Saves the user-chosen assistant name locally (defaults to "SkyPilot" if blank).
+pub fn save_assistant_name(name: &str) -> Result<String, String> {
+    let Some(path) = assistant_name_path() else {
+        return Err("LOCALAPPDATA not set.".to_string());
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let cleaned: String = name.trim().chars().take(32).collect();
+    let final_name = if cleaned.is_empty() {
+        "SkyPilot".to_string()
+    } else {
+        cleaned
+    };
+    std::fs::write(&path, &final_name).map_err(|e| format!("Could not save assistant name: {e}"))?;
+    Ok(final_name)
+}
