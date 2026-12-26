@@ -1,7 +1,7 @@
 use crate::{
-    audio, capture, computer_agent, credentials, input, loop_guard, overlay, policy, privacy,
-    session_recorder, state, telemetry, tool_registry, uia, vision_policy, visual_designer,
-    wake_word, windows_api,
+    audio, capture, computer_agent, credentials, input, loop_guard, memory, overlay, policy,
+    privacy, session_recorder, state, telemetry, tool_registry, uia, vision_policy,
+    visual_designer, wake_word, windows_api,
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -867,6 +867,7 @@ fn execute_tool(
             }
             (json!({ "ok": true, "reaction": reaction }), None)
         }
+        "memory" => (memory::execute(args), None),
         _ => (json!({ "ok": false, "error": format!("Unknown tool: {name}") }), None),
     }
 }
@@ -1238,9 +1239,10 @@ async fn run_persistent_loop(
             }
             if let Ok(rt) = manager.recent_tasks.lock() {
                 if !rt.is_empty() {
+                    let summary = rt.join(" | ");
+                    memory::append_episode(&format!("Compacted tasks: {summary}"));
                     pending_prompts.push(format!(
-                        "[Session memory after compaction — do NOT reply aloud, just remember:] Recent tasks: {}",
-                        rt.join(" | ")
+                        "[Session memory after compaction — do NOT reply aloud, just remember:] Recent tasks: {summary}. Core memory (USER.md, MEMORY.md) is already loaded in system instructions; use memory(action='search') if older details are needed."
                     ));
                 }
             }

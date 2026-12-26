@@ -54,6 +54,8 @@ pub const ACTIVE_TOOLS: &[&str] = &[
     // Non-blocking Sakura avatar expressions & reactions
     "set_avatar_emotion",
     "trigger_avatar_reaction",
+    // Unified sandboxed filesystem memory VFS
+    "memory",
 ];
 
 /// Returns true only if `name` is currently registered in `ACTIVE_TOOLS`.
@@ -614,6 +616,32 @@ pub fn all_tools() -> Vec<ToolEntry> {
                 })
             },
         },
+        ToolEntry {
+            name: "memory",
+            group: ToolGroup::System,
+            declaration: || {
+                json!({
+                    "name": "memory",
+                    "description": "Unified sandboxed filesystem memory (%LOCALAPPDATA%\\SkyPilot\\memory). Read/write/update/delete/list/search Markdown notes (USER.md, MEMORY.md index, facts/<topic>.md, episodes/YYYY-MM-DD.md). Never save secrets/passwords.",
+                    "parameters": {
+                        "type": "OBJECT",
+                        "properties": {
+                            "action": {
+                                "type": "STRING",
+                                "description": "One of: read, write, update, delete, list, search.",
+                                "enum": ["read", "write", "update", "delete", "list", "search"]
+                            },
+                            "path": { "type": "STRING", "description": "Relative path: USER.md, MEMORY.md, facts/<topic>.md, or episodes/YYYY-MM-DD.md." },
+                            "content": { "type": "STRING", "description": "Full text for write." },
+                            "target": { "type": "STRING", "description": "Exact existing text to replace for update." },
+                            "replacement": { "type": "STRING", "description": "Replacement text for update." },
+                            "query": { "type": "STRING", "description": "Search query for search." }
+                        },
+                        "required": ["action"]
+                    }
+                })
+            },
+        },
     ]
 }
 
@@ -694,10 +722,19 @@ pub fn build_system_prompt() -> String {
         );
     }
 
-    let user_ctx = crate::credentials::read_user_context();
-    if !user_ctx.is_empty() {
-        parts.push(format!("USER_PREFERENCES: {user_ctx}"));
+    let core_mem = crate::memory::load_core_prompt();
+    if !core_mem.is_empty() {
+        parts.push(core_mem);
+    } else {
+        let user_ctx = crate::credentials::read_user_context();
+        if !user_ctx.is_empty() {
+            parts.push(format!("USER_PREFERENCES: {user_ctx}"));
+        }
     }
+    parts.push(
+        "Use `memory` to recall or update durable user facts/preferences. Keep MEMORY.md short as an index and store details in facts/<topic>.md; never save secrets or raw transcripts."
+            .to_string(),
+    );
 
     parts.join(" ")
 }
@@ -710,7 +747,7 @@ mod tests {
     #[test]
     fn all_tools_have_unique_names() {
         let tools = all_tools();
-        assert_eq!(tools.len(), 32);
+        assert_eq!(tools.len(), 33);
         let mut seen = HashSet::new();
         for t in &tools {
             assert!(seen.insert(t.name), "Duplicate tool name: {}", t.name);
@@ -723,7 +760,7 @@ mod tests {
     fn active_declarations_match_async_dual_brain_six() {
         let payload = active_declarations();
         let decls = payload[0]["functionDeclarations"].as_array().unwrap();
-        assert_eq!(decls.len(), 11);
+        assert_eq!(decls.len(), 12);
         let names: HashSet<&str> = decls.iter().map(|d| d["name"].as_str().unwrap()).collect();
         for expected in [
             "capture_screen",
@@ -737,6 +774,7 @@ mod tests {
             "open_folder",
             "set_avatar_emotion",
             "trigger_avatar_reaction",
+            "memory",
         ] {
             assert!(names.contains(expected), "Missing active tool: {expected}");
         }
@@ -748,7 +786,7 @@ mod tests {
     #[test]
     fn summary_mentions_counts_and_groups() {
         let s = active_summary();
-        assert!(s.starts_with("11/32 tools registered"));
+        assert!(s.starts_with("12/33 tools registered"));
         assert!(s.contains("vision:capture_screen"));
         assert!(s.contains("vision:render_visual"));
         assert!(s.contains("vision:run_computer_task"));
@@ -758,5 +796,6 @@ mod tests {
         assert!(s.contains("apps:open_folder"));
         assert!(s.contains("system:set_avatar_emotion"));
         assert!(s.contains("system:trigger_avatar_reaction"));
+        assert!(s.contains("system:memory"));
     }
 }

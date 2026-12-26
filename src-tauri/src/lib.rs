@@ -7,6 +7,7 @@ mod confirm;
 mod credentials;
 mod input;
 mod loop_guard;
+mod memory;
 mod otlp;
 mod overlay;
 mod policy;
@@ -615,6 +616,12 @@ pub fn run() {
             }
 
             shared_for_setup.log("info", "SkyPilot ready (Medium Integrity / UIPI respected)");
+            if let Ok(mem_dir) = memory::ensure_initialized() {
+                shared_for_setup.log(
+                    "ok",
+                    format!("Memory VFS ready at {}", mem_dir.to_string_lossy()),
+                );
+            }
             match ensure_chrome_extension_bundled(app.handle()) {
                 Ok(ext_dir) => {
                     shared_for_setup.log(
@@ -663,6 +670,7 @@ pub fn run() {
             set_capture_visibility,
             get_user_context,
             save_user_context,
+            open_memory_folder,
             get_assistant_name,
             save_assistant_name,
             get_wake_word_config,
@@ -770,6 +778,16 @@ fn open_session_path(path: String) -> Result<(), String> {
 #[tauri::command]
 fn get_user_context() -> String {
     credentials::read_user_context()
+}
+
+#[tauri::command]
+fn open_memory_folder() -> Result<(), String> {
+    let dir = memory::ensure_initialized()?;
+    Command::new("explorer.exe")
+        .arg(&dir)
+        .spawn()
+        .map_err(|e| format!("Could not open memory folder: {e}"))?;
+    Ok(())
 }
 
 #[tauri::command]
