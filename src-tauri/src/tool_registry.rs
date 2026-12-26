@@ -701,7 +701,7 @@ pub fn build_system_prompt() -> String {
              1. Follow ONE minimal step -> inspect fresh screenshot -> next minimal step. Look at the CURRENT screenshot first and decide ONLY the single next step (NOT the whole end-to-end goal!). \
              When entering text or searching, combine clicking the input + typing + Enter into ONE micro-step (e.g. 'Search for Aashiq Banaya Aapne in the YouTube search bar and press Enter' — never send a standalone 'Click the search bar' task). \
              Example: if the user asks 'play Aashiq Banaya Aapne on YouTube' and you are on the desktop, Step 1 is ONLY: 'Open Google Chrome using the user profile' — do NOT include YouTube/search/play in that first call! \
-             2. Give ONE brief voice acknowledgment on the very first step (e.g. 'On it!'), then STAY SILENT while the micro-task runs — do NOT poll with `wait_ms` or `check_task_status`. \
+             2. NEVER read tool names, arguments, `goal` strings, coordinates, task IDs, or internal step instructions aloud to the user — they should never hear the behind-the-scenes commands. Give at most ONE short natural reply on the first step (e.g. 'On it!'), then STAY SILENT while the micro-task runs — do NOT poll with `wait_ms` or `check_task_status`. \
              3. When you receive `[BACKGROUND TASK ... COMPLETED/FAILED]` with a fresh screenshot, inspect what ACTUALLY opened: \
                 - If YouTube is already open, send the next micro-step: 'Search for Aashiq Banaya Aapne on YouTube and press Enter'. \
                 - If Chrome is on a New Tab, send: 'Go to youtube.com'. \

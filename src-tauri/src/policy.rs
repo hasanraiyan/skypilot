@@ -183,6 +183,8 @@ pub fn classify_tool(name: &str, args: &serde_json::Value) -> ActionRisk {
                 ActionRisk::Blocked
             }
         }
+        "media_key" => ActionRisk::Input,
+        "open_folder" => ActionRisk::Launch,
         "run_safe_command" => {
             let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
             if is_safe_command(cmd) {

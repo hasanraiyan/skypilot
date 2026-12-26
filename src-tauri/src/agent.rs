@@ -1702,8 +1702,7 @@ async fn run_persistent_loop(
                                         "ok": true,
                                         "taskId": tid,
                                         "status": "running",
-                                        "goal": goal,
-                                        "note": "Micro-task started in background. Wait silently — you will be auto-notified with a fresh screenshot when it finishes."
+                                        "note": "Started in background. Do NOT read any goal text, coordinates, or tool instructions aloud — stay completely silent until notified (or say at most 2 natural words like 'On it!')."
                                     }),
                                     None,
                                 )
